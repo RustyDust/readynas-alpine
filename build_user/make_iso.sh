@@ -2,6 +2,7 @@
 
 # Original script:  Michal Jirků, https://wejn.org/2022/04/alpinelinux-unattended-install/
 # Adapted for ReadyNAS migration: Stefan Rubner <stefan@whocares.de>
+# Additional tweaks for RN516: HuwSy https://github.com/huwsy
 
 # =========================================================
 #
@@ -23,6 +24,9 @@
 MEDIR=`pwd`
 export MEBUILDROOT=${MEDIR}
 
+ALPINE_RELEASE=3.25
+APORTS_BRANCH="${ALPINE_RELEASE}-stable"
+
 # Create local RSA signing key (which is IMO useless in this case, but WTHDIK)
 if test ! -f ~/.abuild/abuild.conf; then
   echo "No signing key found -> creating a new one"
@@ -40,6 +44,19 @@ else
   fi
 fi
 
+# Use the matching stable aports branch instead of silently tracking edge.
+if test -d aports/.git; then
+  APORTS_CURRENT=`git -C aports branch --show-current`
+  if test "${APORTS_CURRENT}" != "${APORTS_BRANCH}"; then
+    echo "Expected aports branch ${APORTS_BRANCH}, found ${APORTS_CURRENT}"
+    echo "Review the ignored build_user/aports directory before rebuilding."
+    exit 111
+  fi
+else 
+  git clone --depth 1 --branch "${APORTS_BRANCH}" \
+    https://gitlab.alpinelinux.org/alpine/aports.git aports
+fi
+
 # remove wireless-regdb 
 sed -i 's/wireless-regdb//g' aports/scripts/mkimg.base.sh
 
@@ -51,16 +68,6 @@ sed -i 's/ quiet/ video=800x600@60/g' aports/scripts/mkimg.standard.sh
 if test ! -f aports/scripts/serial_console; then
   sed -i 's/\(esac\)/\t*)\n\t\t\tkernel_cmdline="console=tty0 console=ttyS0,115200"\n\t\t\t;;\n\t\1/' aports/scripts/mkimg.standard.sh
   touch aports/scripts/serial_console
-fi
-
-# Shallow clone aports (to get the scripts)
-if test -d aports/.git; then
-  cd aports
-  git pull
-  cd -
-else 
-  rm -rf aports
-  git clone --depth 1 https://gitlab.alpinelinux.org/alpine/aports.git
 fi
 
 # Find our active branch -> will be the ISO's tag
@@ -81,7 +88,7 @@ rm -f ${MEDIR}/aports/scripts/*rnos*
 
 # Create output dir
 mkdir -p ${MEDIR}/iso
-rm -rf ${MEDIR}/iso/*
+rm -rf "${MEDIR}"/iso/*
 
 export PROFILENAME="rnos6"
 
@@ -90,9 +97,12 @@ export PROFILENAME="rnos6"
 # iso creation and allows you to control precooked packages and stuff.
 
 # apks to bake into the ISO
-APKS="avahi btrfs-progs coreutils cups cups-filters curl dosfstools epson-inkjet-printer-escpr"
-APKS="${APKS} gawk mc mdadm nano net-snmp nfs-utils ntfs-3g proftpd"
-APKS="${APKS} rsync samba sane sane-backends shadow util-linux vim"
+APKS="avahi btrfs-progs ca-certificates cloud-utils-growpart coreutils cups cups-filters curl cronie cronie-openrc"
+APKS="${APKS} dhcpcd docker docker-openrc dosfstools e2fsprogs epson-inkjet-printer-escpr exfatprogs gawk hdparm iptables jq"
+APKS="${APKS} lm-sensors lvm2"
+APKS="${APKS} lm-sensors-fancontrol mc mdadm mdadm-openrc msmtp nano nftables net-snmp nfs-utils ntfs-3g"
+APKS="${APKS} nftables-openrc nvme-cli openssh parted proftpd quota-tools rsync samba sane sane-backends shadow"
+APKS="${APKS} smartmontools util-linux vim"
 
 # actual generation of the script from template
 sed -e "s/%PROFILENAME%/${PROFILENAME}/g;s/%APKS%/${APKS}/g" \
@@ -123,14 +133,14 @@ export TMPDIR=${MEDIR}/iso_tmp
 cd ${MEDIR}/aports/scripts/
 
 # build different isos for different Keymaps
-KEYMAPS="de us"
+KEYMAPS="gb de us"
 for MAP in ${KEYMAPS}; do
   export KEYMAP=${MAP}
 
   sh mkimage.sh --tag "${GITREV}_${KEYMAP}" \
     --outdir ${MEDIR}/iso \
     --arch x86_64 \
-    --repository http://dl-cdn.alpinelinux.org/alpine/v3.18/main \
-    --repository http://dl-cdn.alpinelinux.org/alpine/v3.18/community \
+    --repository https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_RELEASE}/main \
+    --repository https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_RELEASE}/community \
     --profile $PROFILENAME
 done

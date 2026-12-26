@@ -6,13 +6,20 @@
 Creates an ISO image for an automated installer that replaces ReadyNAS OS with 
 [Alpine Linux](https://alpinelinux.org) while at the same time
 - leaving the data intact
-- preserve all SMB shares
+- preserve all SMB/NFS/FTP shares
 - migrating user accounts over to alpine
 
 > **Warning**
 > This is work in progress! Expect errors and problems! Notably your ReadyNAS
 > may refuse to boot after running the code. So be prepared to have to do some
 > restore work.
+
+> **Destructive reset and data-safety notice**
+> Every successful install formats the detected OS root array, including an
+> Alpine-to-Alpine run. Before formatting, the installer briefly enables writes
+> only on the data array backup select service settings and boot-recovery
+> files then returns it to read-only. A failed preflight/backup aborts before
+> root formatting. Keep an independent backup of irreplaceable data.
 
 ## Prerequisites
 
@@ -23,22 +30,18 @@ Creates an ISO image for an automated installer that replaces ReadyNAS OS with
 
 ## Quick Start / Usage
 
-If you want to jump right into the fry just grab the latest ISO image from [Releases](./releases),
-and burn it on an USB stick. I currently use [Balena Etcher](https://etcher.balena.io/#download-etcher)
-but you may prefer other methods.
-
-Next, follow the procedure to boot your ReadyNAS from that stick as
+Follow the procedure to boot your ReadyNAS from that stick as
 outlined in [NETGEAR Support: How do I use the USB Recovery Tool on my ReadyNAS OS 6 storage system?](USBRecovery.md).
 
 If all goes well the ReadyNAS will boot from the USB stick, the converter will do its thing and when
 it's done it will finish the conversion with a reboot. You then have an converted ReadyNAS that
 
-- runs the latest stable [Alpine Linux (Extended)](https://alpinelinux.org)
+- runs the latest stable [Alpine Linux](https://alpinelinux.org)
 - can be accessed via `ssh` using `root` as the username and `password` as password
 - has all the old data located in `/data`
 - has the user's home data from the ReadyNAS located in `/home`
 - has all the previously installed apps in `/apps` (but disabled!)
-- runs all the sharing services previoulsy enabled on the ReadyNAS (samba, nfs, ftp, rsync)
+- runs all the sharing services previously enabled on the ReadyNAS (samba, nfs, ftp, rsync)
 
 ### Things to note:
 
@@ -81,28 +84,42 @@ it's done it will finish the conversion with a reboot. You then have an converte
 
 ## Building
 
-If you want to tweak the converter you will need to roll your own ISO.
+If you want to use the converter you will need to roll your own ISO, no precompiled releases exist.
 
 ### Build requirements
 
-- working [Alpine Linux (Extended)](https://alpinelinux.org/downloads/) system (bare metal or virtual) with
+- working [Alpine Linux (Stable)](https://alpinelinux.org/downloads/) system (bare metal or virtual) with
+  
   - at least 2 virtual CPUs (the more the better)
   - at least 2 GB of RAM (the more the better)
   - at least 4 GB hard disk space (the more ... you got it by now, I guess)
   - SSD preferred but not required (it's your time after all)
   - working internet connection
+
+- this will grant the `abuild` group passwordless unrestricted sudo on that build host, so ideally virtual
+
+  - `qemu-img create -f qcow2 alpine.qcow2 16G`
+  - `qemu-system-x86_64 -m 512 -nic user,hostfwd=tcp::2222-:22 -boot once=d -cdrom Downloads/alpine-standard-3.25.1-x86_64.iso -drive file=alpine.qcow2 -enable-kvm`
+  - `vncviewer 127.0.0.1:5900`
+  - `setup-alpine`
+  - ...
+  - `ssh root@localhost -p 2222`
+     
 - `git` installed on the Alpine Linux host
 
 ### Preparing for the build
 
 #### As user `root`
 1) Login to your Alpine box as user `root`
+   
 1) clone this repo:
 
-   `git clone https://github.com/RustyDust/rnx-alpine`
+   `git clone https://github.com/RustyDust/readynas-alpine`
+   
 1) run the script to create the build user (optional if you already have one):
 
    `root_user/create_build_user.sh`
+   
 1) switch to the build user:
 
    `su - build`
@@ -111,9 +128,10 @@ If you want to tweak the converter you will need to roll your own ISO.
 
 1) check out the repo again (yeah, I know ...)
 
-   `git clone https://github.com/RustyDust/rnx-alpine`
+   `git clone https://github.com/RustyDust/readynas-alpine`
 
-1) make necessary/intended changes to 
+1) make necessary/intended changes to
+
    - `template/genapkovl.template`
    - `template/preseed.template`
 
@@ -125,6 +143,7 @@ If you want to tweak the converter you will need to roll your own ISO.
    cd build_user
    ./make_iso.sh
    ```
+   
 1) Sit back and wait for approx 15 minutes 
 
 ## Submitting patches

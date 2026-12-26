@@ -1,14 +1,12 @@
 #!/bin/sh
+set -e
+
+# Headless install of Alpine 3.25 from the booted live environment to ReadyNAS
 
 # --------------------------------------------------------
 # Check if we're on a freshly converted system
 
 if test -f /boot/.readynas_converted; then
-  # remove ReadyNAS conversion tools
-  rc-update del local boot
-  rm -f /boot/.readynas_converted
-  rm -f /root/answers
-
   # create users and update files
   while read line; do
     # get user name and id
@@ -19,39 +17,43 @@ if test -f /boot/.readynas_converted; then
     if test ${UID} -ge 98; then
       # found someone we're interested in
       echo "Checking user $UNAME"
-      AUSER=`grep ${UNAME} /etc/passwd`
+      AUSER=$(grep "^${UNAME}:" /etc/passwd || true)
       if test -z "${AUSER}"; then
         echo "User ${UNAME} doesn't exist -> creating"
         # get group name for RN user
-        UGNAME=`grep ":${UGID}:" /rnos_bak/etc/group | awk -F: '{ print $1 }'`
+        UGNAME=$(awk -F: -v gid="$UGID" '$3 == gid {print $1; exit}' /data/rnos.bak/etc/group)
+        [ -n "$UGNAME" ] || {
+          echo "ERROR: No original group found for GID $UGID"
+          exit 111
+        }
         # check whether group already exists
-        GROUP=`grep "^${UGNAME}:" /etc/group`
+        GROUP=$(grep "^${UGNAME}:" /etc/group || true)
         if test -z "${GROUP}"; then
           # nope, need to create
           echo "Group ${UGNAME} doesn't exist -> creating"
           # check if we already have a group with gid UGID
-          GID=`grep ":${UGID}:" /etc/group`
+          GID=$(grep ":${UGID}:" /etc/group || true)
           if test -z "${GID}"; then
             # nope, so just use the UGID
-            addgroup -g ${UGID} ${UGNAME}
+            addgroup -g ${UGID} ${UGNAME} 
             # and add the user
-            adduser -h ${UHOME} -s /bin/sh -G ${UGNAME} -D ${UNAME}
+            adduser -u ${UID} -h ${UHOME} -s /bin/sh -G ${UGNAME} -D ${UNAME}
             # no need to change the group since we already created
             # one with a matching GUID
             find /data -user ${UID} -exec chown ${UNAME}: {} \;
           else
             # yup, so new group and chown
             addgroup ${UGNAME}
-            adduser -h ${UHOME} -s /bin/sh -G ${UGNAME} -D ${UNAME}
+            adduser -u ${UID} -h ${UHOME} -s /bin/sh -G ${UGNAME} -D ${UNAME}
             find /data -group ${UGID} -exec chown :${UGNAME} {} \;
           fi
         else
           # get GID of existing alpine group
-          adduser -h ${UHOME} -s /bin/sh -G ${UGNAME} -D ${UNAME}
+          adduser -u ${UID} -h ${UHOME} -s /bin/sh -G ${UGNAME} -D ${UNAME}
           find /data -group ${UGID} -exec chown :${UGNAME} {} \;
         fi
         # group done, now for the user
-        find /data -user ${UGID} -exec chown ${UNAME}: {} \;
+        find /data -user ${UID} -exec chown ${UNAME}: {} \;
         # set the password for every user we created to 'password'
         echo "${UNAME}:password" | chpasswd
       else
@@ -62,10 +64,10 @@ if test -f /boot/.readynas_converted; then
         find /data -group $UGID -exec chown :$AGID {} \;
       fi
     fi
-  done < /rnos_bak/etc/passwd
+  done < /data/rnos.bak/etc/passwd
 
   # fix some symlinks
-  ln -s home homes
+  ln -s /home /homes || true
 
   # finally delete ourselves
   rm -f /etc/local.d/preseed.start
@@ -73,11 +75,53 @@ if test -f /boot/.readynas_converted; then
   # change owner of /var/lib/rpcbind/*
   chown -R rpc:rpc /var/lib/rpcbind/.
 
+  # remove ReadyNAS conversion tools
+  rc-update del local boot
+  rm -f /boot/.readynas_converted
+
   # and update from package repository
   apk upgrade
 
   exit
 fi
+
+# =========================================================
+# 
+# Part 0: Logging and crash
+#
+# =========================================================
+
+MIGRATION_LOG=/tmp/rnx-alpine-migration.log
+
+umask 077
+: > "$MIGRATION_LOG" || exit 1
+exec >> "$MIGRATION_LOG" 2>&1
+
+fail() {
+    echo "ERROR: $*"
+    
+    # Prevent recursive EXIT handling
+    trap - EXIT
+    
+    apk update || true
+    apk add openssh nano || true
+    rc-service sshd stop || true
+    
+    # Attempt to restore SSH access into this live environment to allow log reading under simple credentials
+    cat > /etc/ssh/sshd_config <<'EOF' || true
+PasswordAuthentication yes
+PermitRootLogin yes
+KbdInteractiveAuthentication no
+EOF
+
+    rc-service sshd start || true
+    echo "root:password" | chpasswd
+
+    exit 111
+}
+
+# Only invoke recovery when exiting unsuccessfully
+trap 'rc=$?; if [ "$rc" -ne 0 ]; then fail "$rc"; fi' EXIT
 
 # =========================================================
 # 
@@ -91,72 +135,114 @@ fi
 sed -i -r 's,#(.*/v.*/community),\1,' /etc/apk/repositories
 apk update
 
-# --------------------------------------------------------
-# Add required packages
-apk add avahi btrfs-progs coreutils cups cups-filters curl dhcpcd dosfstools gawk mc mdadm nano net-snmp nfs-utils ntfs-3g proftpd rsync samba sane sane-backends shadow util-linux
+# apks to bake into the live image
+apk add btrfs-progs coreutils dosfstools gawk mdadm shadow util-linux
 
 modprobe btrfs
 modprobe raid0
 modprobe raid1
-modprobe raid5
+modprobe raid10
+modprobe raid456
 modprobe vfat
 
 # -- assemble raid arrays
 mdadm --assemble --scan
 
 # -- check for BTRFS file systems
-# - Step1: get list of file systems
-BTRFSFS=`btrfs filesystem show | awk -F\' '/^Label:/ { print $2 }'`
-
-# - Step2: split in root and data volumes
-#   ROOTFS is the mount for the old ReadyNAS OS (/root/rnos_bak)
-#   DATAFS is a list for mounted data volumes under /
+#   ROOTFS is the mount for the old ReadyNAS OS
+#   DATAFS is the mounted data volume under /data
 ROOTFS=
+ROOTDEV=
+ROOTCOUNT=0
 DATAFS=
-for FS in ${BTRFSFS}; do
-  if test ! -z `echo ${FS} | grep root`; then
-    ROOTFS=${FS}
-  else
-    DATAFS="${DATAFS}${FS} "
-  fi
-done
+DATADEV=
+DATACOUNT=0
+
+btrfs filesystem show --raw |
+awk '
+    /^Label:/ {
+        label = $2
+        gsub(/'\''/, "", label)
+    }
+    /path / {
+        for (i = 1; i <= NF; i++) {
+            if ($i == "path") {
+                print label, $(i+1)
+                break
+            }
+        }
+    }
+' > /tmp/btrfs-devices
+
+if [ ! -s /tmp/btrfs-devices ]; then
+    fail "Btrfs device discovery returned no devices"
+fi
+
+while read -r LABEL DEV; do
+    case "$LABEL" in
+        *root*)
+            if [ -z "$ROOTFS" ]; then
+                ROOTFS=$LABEL
+            fi
+            ROOTDEV=$DEV
+            ROOTCOUNT=$((ROOTCOUNT + 1))
+            ;;
+        *data*)
+            if [ -z "$DATAFS" ]; then
+                DATAFS=$LABEL
+            fi
+            DATADEV=$DEV
+            DATACOUNT=$((DATACOUNT + 1))
+            ;;
+    esac
+done < /tmp/btrfs-devices
+
+rm -f /tmp/btrfs-devices
+
+if [ "$ROOTCOUNT" -gt 1 ]; then
+  fail "Too many roots for safe install"
+fi
+
+if [ "$DATACOUNT" -gt 1 ]; then
+  fail "Too many datas for safe install"
+fi
 
 if test -z "${ROOTFS}"; then
-  echo "No ReadyNAS OS root partition foubnd -> aborting!!"
-  exit 111
+  fail "No ReadyNAS OS root partition found -> aborting!!"
 fi
 
 if test -z "${DATAFS}"; then
-  echo "No data volumes found -> you sure this is a ReadyNAS?"
-  exit 111
+  fail "No data volume found -> you sure this is a ReadyNAS?"
 fi
 
-# !!!
-# If we have more than one data partition, on which one do we place the
-# OS stuff? For now we just use the first one we find that has a '.apps'
-# subvolume and thus has to be the first one created when installing the
-# ReadyNAS for the first time.
-# !!!
 OSVOL=
 APPVOL=
-ADDMNT=
+LOGONLY=0
 
 # create temporary mount dir for our checks
 mkdir -p /tmp_btrfs
+
+for DS in ${ROOTFS}; do
+  # - get the BTRFS subvolumes, likely only 1 but should contain proc to ensure its the right one
+  mount LABEL=${DS} /tmp_btrfs
+  if [ -d /tmp_btrfs/proc ]; then
+    # remember the OS volume
+    OSVOL=${DS}
+  fi
+  umount /tmp_btrfs
+done
+
 for DS in ${DATAFS}; do
   # - get the BTRFS subvolumes
   mount LABEL=${DS} /tmp_btrfs
-  TSTVOL=`btrfs subvolume list /tmp_btrfs | grep \.apps`
-  # if we have a .apps subvol, this will be our OSVOL
+  TSTVOL=$(btrfs subvolume list /tmp_btrfs | grep '\.apps' || :)
+  # if we have a .apps subvol, this will be our APPVOL
   if test ! -z "${TSTVOL}"; then
-    # remember the OS volume
-    OSVOL=${DS}
+    # remember the APP volume
     APPVOL=${DS}
-    # mount it to /mnt for setup-disks
-    mount LABEL=${DS} /mnt
-  else
-    # collect the non-OS volumes here
-    ADDMNT="${ADDMNT}${DS}"
+    if test -f /tmp_btrfs/logonly; then
+      LOGONLY=1
+    fi
   fi
   umount /tmp_btrfs
 done
@@ -164,79 +250,117 @@ rm -rf /tmp_btrfs
 
 # by now we should have an OS volume
 if test -z "${OSVOL}"; then
-  echo "Unable to find suitable volume for OS -> aborting"
-  exit 111
+  fail "Unable to find suitable volume for OS -> aborting"
 fi
 
-# and it should be mounted
-TSTMNT=`mount | grep /mnt`
-if test -z "$TSTMNT"; then
-  echo "No root volume mounted -> can't continue :-("
-  exit 111
+# by now we should have an APP volume
+if test -z "${APPVOL}"; then
+  fail "Unable to find suitable volume for APP -> aborting"
 fi
 
-# mount app volume
-if test ! -d /mnt/apps; then
-  mkdir /mnt/apps
-fi
-mount LABEL=${OSVOL} -o subvol=.apps /mnt/apps
+# dont install if array degraded
+for sys_array in /sys/block/md*; do
+  [ -r "$sys_array/md/degraded" ] || continue
+  device="/dev/${sys_array##*/}"
+  [ -b "$device" ] ||
+    fail "Expected RAID array missing: $device"
+  degraded=$(cat "$sys_array/md/degraded") ||
+    fail "Cannot read RAID health: $device"
+  [ "$degraded" = "0" ] ||
+    fail "$device is degraded"
+  sync_action=$(cat "$sys_array/md/sync_action") ||
+    fail "Cannot read RAID sync state: $device"
+  [ "$sync_action" = "idle" ] ||
+    fail "$device is currently syncing/checking"
+done
 
-# mount additional volumes if any
-if test ! -z "${ADDMNT}"; then
-  for ADD in ${ADDMNT}; do
-    SUBPATH=`echo ${ADD} | awk -F: '{ print $2}'`
-    mkdir -p /mnt/${SUBPATH}
-    mount LABEL=${ADD} /mnt/${SUBPATH}
-  done
-fi
-
-# mount backup of old ReadyNAS OS
-mkdir -p /mnt/rnos_bak
-mount LABEL=${ROOTFS} /mnt/rnos_bak
-
-echo "root:${ROOTFS}"
-echo "os:  ${OSVOL}"
-echo "app: ${APPVOL}"
-echo "oth: ${ADDMNT}"
-
-# -- find the original ReadyNAS USB boot drive
-USBDISK=`lsblk -io KNAME,MODEL | grep "USB DISK" | awk '{ print $1 }'`
+# find the original ReadyNAS USB boot drive
+USBDISK=$(
+    lsblk -dn -o KNAME,MODEL |
+    awk 'toupper($0) ~ /USB DISK/ { print $1; exit }'
+)
 if test -z "${USBDISK}"; then
-  echo "No USB boot disk found -> you sure this is a ReadyNAS?"
-  exit 111
+  fail "No USB boot disk found -> you sure this is a ReadyNAS?"
 fi
 
-# mount the boot disk so we can use it
-mkdir -p /mnt/boot
-mount /dev/${USBDISK}1 /mnt/boot
+# Ensure UUIDs can be retreived, even if the format causes a change, to ensure the disks are functional
+get_uuid() {
+    label=$1
+    uuid=$(blkid -s UUID -o value -L "$label") ||
+        return 1
+    [ -n "$uuid" ] || return 1
+    printf 'UUID="%s"\n' "$uuid"
+}
 
-# create a backup in /mnt/rnos_bak/boot
-mkdir -p /mnt/rnos_bak/boot
-tar cf - . -C /mnt/boot | tar -C /mnt/rnos_bak/boot -xf -
-cd - 2>&1 /dev/null
-# make a backup copy of the original MBR
-dd if=/dev/${USBDISK} of=/mnt/rnos_bak/boot/readynas.mbr bs=446 count=1
+OSUUID=$(get_uuid "$OSVOL") ||
+    fail "Unable to retrieve OS UUID"
 
-# delete old stuff to make some room otherwise we may run into
-# problems on ReadyNAS systems with only 128 MB of boot storage
-rm -f /mnt/boot/*
+APPUUID=$(get_uuid "$APPVOL") ||
+    fail "Unable to retrieve APP UUID"
 
-# override system configs of alpine here
-mkdir -p /etc/frontview
-SVCS="proftpd rsync samba"
-for SVC in ${SVCS}; do
-  tar cf - ${SVC} -C /mnt/rnos_bak/etc/frontview | tar -C /etc/frontview -xf -
-done
-# use ReadyNAS configs for our Services
-SVCS="proftpd samba snmp"
-for SVC in ${SVCS}; do
-  tar cf - ${SVC} -C /mnt/rnos_bak/etc | tar -C /etc -xf -
-done
-# Rsync only has a config file
-tar cf - /mnt/rnos_bak/etc/rsyncd.conf | tar -C /etc -xf -
-# and don't forget the NFS exports
-# !!! PROBABLY NEEDS TWEAKING !!!
-tar cf - /mnt/rnos_bak/etc/exports | tar -C /etc -xf -
+test -b "$ROOTDEV" ||
+  fail "Root device is not a valid block device: $ROOTDEV"
+
+# !!! HINT !!!
+# This is known root on my device but may not be correct for all and more just in case during testing
+#if [ "$ROOTDEV" != "/dev/md0" ]; then
+#  fail "Hard blocker: refusing to format unexpected root device: $ROOTDEV"
+#fi
+
+# backup the existing boot before progressing
+mkdir -p /tmp/tmp_boot
+mount "/dev/${USBDISK}1" /tmp/tmp_boot || fail "Unable to mount boot to backup"
+
+mkdir -p /tmp/tmp_os
+mount -t btrfs -o subvolid=5 "$ROOTDEV" /tmp/tmp_os || fail "Unable to mount os to backup"
+
+mkdir -p /tmp/tmp_data
+mount -t btrfs -o subvolid=5 "LABEL=$APPVOL" /tmp/tmp_data || fail "Unable to mount data to backup"
+
+mkdir -p /tmp/tmp_data/rnos.bak
+
+if test ! -d /tmp/tmp_data/rnos.bak/etc; then
+  mkdir -p /tmp/tmp_data/rnos.bak/etc/network /tmp/tmp_data/rnos.bak/etc/default
+  # selecive backup of parts used later
+  cp /tmp/tmp_os/etc/hostname /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup host name"
+  cp /tmp/tmp_os/etc/resolv.conf /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup resolv"
+  cp /tmp/tmp_os/etc/timezone /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup timezone"
+  cp /tmp/tmp_os/etc/network/interfaces /tmp/tmp_data/rnos.bak/etc/network/ || fail "Failed to backup network"
+  cp /tmp/tmp_os/etc/passwd /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup passwd"
+  cp /tmp/tmp_os/etc/group /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup group"
+  
+  cp /tmp/tmp_os/etc/rsyncd.conf /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup rsyncd"
+  cp /tmp/tmp_os/etc/exports /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup exports"
+
+  # continue here if they fail as these are only present on some backup from and to routes
+  cp /tmp/tmp_os/etc/default/services /tmp/tmp_data/rnos.bak/etc/default/ || echo "Failed to backup services"
+  cp -r /tmp/tmp_os/etc/frontview /tmp/tmp_data/rnos.bak/etc/ || echo "Failed to backup frontview"
+  cp -r /tmp/tmp_os/etc/samba /tmp/tmp_data/rnos.bak/etc/ || echo "Failed to backup samba"
+  cp -r /tmp/tmp_os/etc/proftpd /tmp/tmp_data/rnos.bak/etc/ || echo "Failed to backup proftpd"
+  cp -r /tmp/tmp_os/etc/snpm /tmp/tmp_data/rnos.bak/etc/ || echo "Failed to backup snmp"
+  sync
+fi
+
+# best efforts local copy as the source to decide answers
+mkdir -p /tmp/tmp_settings
+cp -a /tmp/tmp_data/rnos.bak/etc/. /tmp/tmp_settings/ ||
+  fail "Unable to restore settings to temporary directory"
+
+if test ! -f /tmp/tmp_data/rnos.bak/readynas.mbr; then
+  tar -C /tmp/tmp_boot -cf - . |
+    tar -C /tmp/tmp_data/rnos.bak -xf - ||
+    fail "Unable to back up existing boot partition"
+  # only backup readynas once
+  dd if=/dev/${USBDISK} of=/tmp/tmp_data/rnos.bak/readynas.mbr bs=446 count=1 ||
+    fail "Unable to back up existing MBR"
+  # keep copy local incase of serial recovery needed
+  cp /tmp/tmp_data/rnos.bak/readynas.mbr /tmp/tmp_boot/ || fail "Failed to retain local backup"
+  sync
+fi
+
+umount /tmp/tmp_boot
+umount /tmp/tmp_os
+umount /tmp/tmp_data
 
 # =========================================================
 # 
@@ -246,18 +370,29 @@ tar cf - /mnt/rnos_bak/etc/exports | tar -C /etc -xf -
 #
 # =========================================================
 
+# restore settings best efforts
+cp /tmp/tmp_settings/rsyncd.conf /etc/ || true
+cp /tmp/tmp_settings/exports /etc/ || true
+cp -r /tmp/tmp_settings/frontview/samba /etc/ || true
+cp -r /tmp/tmp_settings/frontview/proftpd /etc/ || true
+cp -r /tmp/tmp_settings/frontview/snmp /etc/ || true
+
 # --------------------------------------------------------
 # let's do the easy stuff first
-MEHOST=`cat /mnt/rnos_bak/etc/hostname`
-MEDOMAIN=`cat /mnt/rnos_bak/etc/resolv.conf | grep search | awk '{ print $2 }'`
+MEHOST=$(cat /tmp/tmp_settings/hostname)
+MEDOMAIN=$(awk '$1 == "search" { print $2; exit }' \
+    /tmp/tmp_settings/resolv.conf)
 if test -z "${MEDOMAIN}"; then
-  MEDOMAIN="localhost.localnet"
+  MEDOMAIN="localhost.local"
 fi
-MEDNSSRV=`cat /mnt/rnos_bak/etc/resolv.conf | grep nameserver | grep -v : | awk '{ print $2 }'`
+MEDNSSRV=$(awk '$1 == "nameserver" && $2 !~ /:/ {
+    print $2
+    exit
+}' /tmp/tmp_settings/resolv.conf)
 if test -z "${MEDNSSRV}"; then
   MEDNSSRV="9.9.9.9"
 fi
-METIMEZONE=`cat /mnt/rnos_bak/etc/timezone`
+METIMEZONE=$(cat /tmp/tmp_settings/timezone)
 if test -z "${METIMEZONE}"; then
   METIMEZONE="UTC"
 fi
@@ -277,22 +412,21 @@ iface ${IFACE} inet dhcp
 done
 
 # - let's see whether we have a config first
-if test ! -f /mnt/rnos_bak/etc/network/interfaces; then
+if test ! -f /tmp/tmp_settings/network/interfaces; then
   # most likely a DHCP setup
   INTERFACESOPTS=${MEIFACEDFLT}
 else
   # get the original from the ReadyNAS
-  RNIFACES=`cat /mnt/rnos_bak/etc/network/interfaces`
+  RNIFACES=$(cat /tmp/tmp_settings/network/interfaces)
   if test -z "${RNIFACES}"; then
-    # if empty run with the defaults
     INTERFACESOPTS=${MEIFACEDFLT}
   else
     INTERFACESOPTS="auto lo
 iface lo inet loopback
 
 "
-    # find the configured interfaces
-    RNIFS=`cat ${RNIFACES} | awk '/^iface/ { print $2 }'`
+    RNIFS=$(printf '%s\n' "$RNIFACES" |
+      awk '/^iface/ { print $2 }')
     for RNIF in ${RNIFS}; do
       INTERFACESOPTS="${INTERFACESOPTS}auto ${RNIF}
 "
@@ -307,31 +441,26 @@ fi
 # --------------------------------------------------------
 # create the answers file
 cat - > /root/answers <<-__EOF__
-KEYMAPOPTS="%KEYMAP% %KEYMAP%"
+KEYMAPOPTS=none
 HOSTNAMEOPTS="-n ${MEHOST}"
 DNSOPTS="-d ${MEDOMAIN} ${MEDNSSRV}"
 INTERFACESOPTS="${INTERFACESOPTS}"
-TIMEZONEOPTS="-z ${METIMEZONE}"
+TIMEZONEOPTS="${METIMEZONE}"
 PROXYOPTS=none
-APKREPOSOPTS="-c -1"
-SSHDOPTS="-c openssh"
-USEROPTS="-a -g \"audio video netdev\" admin"
-NTPOPTS="-c chrony"
+APKREPOSOPTS="-1"
+SSHDOPTS=openssh
+USEROPTS="-a -g audio,video,netdev admin"
+NTPOPTS=chrony
+LBUOPTS=none
+APKCACHEOPTS=none
 # since we're using setup-disk /mnt
-DISKOPTS="-z --please-dont-do-anything"
+DISKOPTS="none"
 __EOF__
 
 # --------------------------------------------------------
 # Now run basic setup and fail for disk configuration
-setup-alpine -e -f /root/answers
-
-# ==
-# Optional additional stuff here, like
-# - creating the original users defined on the ReadyNAS
-# - change the passwords
-# - set up SSH keys
-# - ...
-# ===
+setup-alpine -e -f /root/answers ||
+    fail "setup-alpine failed"
 
 # --------------------------------------------------------
 # Tweak /etc/issue, clear /etc/motd
@@ -348,13 +477,15 @@ __EOF__
 #
 # =========================================================
 
-# set the root password
+# set the root password hardcoded as its headless install so must be set on 1st login
 echo "root:password" | chpasswd
 sync
 
 # --------------------------------------------------------
-# source the ReadyNAS setup
-. /mnt/rnos_bak/etc/default/services
+# source the ReadyNAS setup, will not carry forward Alpine to Alpine so silent skip in that case
+. /tmp/tmp_settings/default/services || true
+
+# do this before install so its copied over
 
 if test "${NFS}" = "1"; then
   rc-update add nfs || true
@@ -397,10 +528,11 @@ fi
 # sed -i -e 's/^\(IdleExitTimeout.*\)/# \1/g' /etc/cups/cupsd.conf
 # find active interfaces
 CUPSALLOW=
-ETHS="`ifconfig | grep Ethernet | awk '{ print $1 }'`"
-ETHS=${ETHS//:}
+ETHS=$(ifconfig | awk '/Ethernet/ { print $1 }' || true)
+ETHS=$(printf '%s\n' "$ETHS" | tr -d ':')
 for ETH in $ETHS; do
-  CUPSALLOW="${CUPSALLOW}\n  Allow @IF(${ETH})"
+  CUPSALLOW="${CUPSALLOW}
+  Allow @IF(${ETH})"
   # IPADDRS="`ip a s $ETH | grep inet | grep -v 'scope link' | awk '{ print $2 }'`"
   # for IPAD in ${IPADDRS}; do
   #   CUPSALLOW="${CUPSALLOW}\n  Allow ${IPAD}"
@@ -408,67 +540,72 @@ for ETH in $ETHS; do
 done
 
 # Note: use '#' as separator since CUPSALLOW contains '/'
-sed -e "s#%CUPSALLOW%#${CUPSALLOW}#g" /etc/readynas/cups/cupsd.conf.template > /etc/cups/cupsd.conf
-adduser root lpadmin
-rc-update add cupsd default
+sed -e "s#%CUPSALLOW%#${CUPSALLOW}#g" /etc/readynas/cups/cupsd.conf.template > /etc/cups/cupsd.conf || true
+adduser root lpadmin || true
 
 # force ssh running
-rc-update add ssh default
+rc-update add sshd default
 
 # make damn sure we run on first boot after alpine install
 rc-update add local boot
 
+# last outputs before any destruction
+echo "boot:${USBDISK}"
+echo "root:${ROOTFS}"
+echo "os:  ${OSVOL} ${OSUUID}"
+echo "app: ${APPVOL} ${APPUUID}"
+
+if test "$LOGONLY" = "1"; then
+  # log only mode so exit and remain in the live system ready for someone to analyse the tmp log enabling sshd etc
+  fail "Log-only test mode ended, no destructive progression"
+fi
+
 # =========================================================
 # 
-# Part 4: finalize the disk setup
+# Part 4: finalize the disk setup with formatting, deleting etc before install
 #
 # =========================================================
 
-setup-disk /mnt
+mkfs.btrfs -f -L alpine-root "$ROOTDEV" ||
+  fail "Could not format the verified OS root array"
+mount -t btrfs -o subvolid=5 "$ROOTDEV" /mnt ||
+  fail "Could not mount the new Btrfs root at /mnt"
+mkdir -p /mnt/data /mnt/boot /mnt/apps /mnt/home || fail "Cannot create mount point directories"
+mount "/dev/${USBDISK}1" /mnt/boot ||
+  fail "Cannot mount the internal USB boot partition at /mnt/boot"
+mount -t btrfs -o ro,nologreplay,subvolid=5 "$DATADEV" /mnt/data ||
+  fail "Cannot mount the data array read-only under /mnt/data"
+mount -t btrfs -o ro,nologreplay,subvol=.apps "$DATADEV" /mnt/apps ||
+  fail "Cannot mount the apps array read-only under /mnt/apps"
+mount -t btrfs -o subvol=/home "$DATADEV" /mnt/home ||
+  fail "Cannot mount the apps array read-only under /mnt/home"
 
+# delete old stuff to make some room otherwise we may run into
+# problems on ReadyNAS systems with only 128 MB of boot storage
+# keeping basic boot files currently incase they are needed for ReadyNAS recovery process
+find /mnt/boot -mindepth 1 -maxdepth 1 \
+  ! -name 'ldlinux.sys' ! -name 'syslinux.cfg' ! -name 'kernel' ! -name 'initrd.gz' \
+  -exec rm -rf -- {} +
+
+setup-disk -m sys /mnt ||
+  fail "setup-disk failed"
+
+# Alpine now installs as UUID in extlinux and fstab so only failsafe fix extlinux
 # --------------------------------------------------------
 # Fix root= in /boot/extlinux.conf to use UUID instead
 # - run blkid to get UUID of $OSVOL
-OSUUID=`blkid | grep "\"${OSVOL}\"" | awk '{ match($0, /UUID="[a-f0-9-]+"/, arr); if (arr[0] != "" ) print arr[0] }'`
+OSUUID=$(blkid -s UUID -o value "$ROOTDEV") ||
+  fail "Unable to retrieve new root UUID"
+[ -n "$OSUUID" ] ||
+  fail "New root filesystem has no UUID"
+OSUUID="UUID=\"$OSUUID\""
+
 # kernel doesn't like quoted strings, fstab needs 'em ...
-OSTAB=`echo ${OSUUID} | sed -e 's/"//g'`
+OSTAB=$(printf '%s\n' "$OSUUID" | sed 's/"//g')
 echo "Found $OSTAB for new root partition"
-sed -i -e "s/root=[A-Za-z0-9/=\":-]\+/root=$OSTAB/g" /mnt/boot/extlinux.conf
-sed -i -e "s/ quiet / /g" /mnt/boot/extlinux.conf
+sed -i "/root=UUID=[^ ]*/! s/root=[^ ]*/root=$OSTAB/" /mnt/boot/extlinux.conf
 
-# --------------------------------------------------------
-# Fix /etc/fstab for new system
-echo "${OSUUID}   /           btrfs   rw,relatime,space_cache,subvol=/        0 1" >  /mnt/etc/fstab
-echo "${OSUUID}   /data       btrfs   rw,relatime,space_cache,subvol=/        0 2" >> /mnt/etc/fstab
-echo "${OSUUID}   /apps       btrfs   rw,relatime,space_cache,subvol=/.apps   0 2" >> /mnt/etc/fstab
-echo "${OSUUID}   /home       btrfs   rw,relatime,space_cache,subvol=/home    0 2" >> /mnt/etc/fstab
-
-# --------------------------------------------------------
-# mount the boot disk
-USBUUID=`blkid | grep "^/dev/${USBDISK}1" | awk '{ match($0, /UUID="[A-Fa-f0-9-]+"/, arr); if (arr[0] != "" ) print arr[0] }'`
-if test -z "${USBUUID}"; then
-  echo "Oops, there's no UUID for /dev/${USBDISK}1"
-  exit 111
-fi
-echo "${USBUUID}  /boot       vfat    rw,norelatime,noatime                   0 2" >> /mnt/etc/fstab
-
-# --------------------------------------------------------
-# Find other UUIDs
-ROOTUUID=`blkid | grep "\"${ROOTFS}\"" | awk '{ match($0, /UUID="[a-f0-9-]+"/, arr); if (arr[0] != "" ) print arr[0] }'`
-if test ! -z "${ROOTUUID}"; then
-  echo "${ROOTUUID}   /rnos_bak   btrfs   rw,relatime,space_cache,subvol=/        0 2" >>  /mnt/etc/fstab
-fi
-
-for ADD in ${ADDMNT}; do
-  SUBPATH=`echo ${ADD} | awk -F: '{ print $2 }'`
-  SUBUUID=`blkid | grep "\"${ADD}\"" | awk '{ match($0, /UUID="[a-f0-9-]+"/, arr); if (arr[0] != "" ) print arr[0] }'`
-  if test ! -z "${SUBUUID}"; then
-    echo "${SUBUUID} /${SUBPATH}   btrfs   rw,relatime,space_cache,subvol=/${SUBPATH}        0 2" >>  /mnt/etc/fstab
-  fi
-done
-
-echo "/dev/cdrom    /media/cdrom    iso9660 noauto,ro     0   0" >> /mnt/etc/fstab
-# echo "/dev/usbdisk  /media/cdrom    vfat    noauto        0   0" >> /mnt/etc/fstab
+# reduce disc needs
 echo "tmpfs         /tmp            tmpfs   nosuid,nodev  0   0" >> /mnt/etc/fstab
 
 # --------------------------------------------------------
@@ -476,21 +613,29 @@ echo "tmpfs         /tmp            tmpfs   nosuid,nodev  0   0" >> /mnt/etc/fst
 touch /mnt/boot/.readynas_converted
 
 # --------------------------------------------------------
-# check for syslinux.cfg and move if present
-if test -f /mnt/boot/syslinux.cfg; then
-  mv /mnt/boot/syslinux.cfg /mnt/boot/syslinux.cfg.old
-fi
-
-# --------------------------------------------------------
 # remove quit from kernel command line, try to force video
 sed -i -e "s/ quiet/ video=1024x768@60/g" /mnt/boot/extlinux.conf
 
 # --------------------------------------------------------
 # allow root login with password
-SSHPW=`grep "^PermitRootLogin yes" /mnt/etc/ssh/sshd_config`
+SSHPW=$(grep "^PermitRootLogin yes" /mnt/etc/ssh/sshd_config || true)
 if test -z "${SSHPW}"; then
   sed -i -e 's/\(#PermitRootLogin.*\)/\1\nPermitRootLogin yes/g' /mnt/etc/ssh/sshd_config
 fi
+
+# apks to bake into the ISO
+APKS="avahi btrfs-progs ca-certificates coreutils cups cups-filters curl"
+APKS="${APKS} dhcpcd docker docker-openrc dosfstools e2fsprogs epson-inkjet-printer-escpr exfatprogs gawk hdparm iptables jq"
+APKS="${APKS} lm-sensors lvm2"
+APKS="${APKS} lm-sensors-fancontrol mc mdadm mdadm-openrc msmtp nano nftables net-snmp nfs-utils ntfs-3g"
+APKS="${APKS} nftables-openrc nvme-cli openssh parted proftpd quota-tools rsync samba sane sane-backends shadow"
+APKS="${APKS} smartmontools util-linux vim"
+APKS="${APKS} eudev eudev-openrc mdadm-udev udev-init-scripts udev-init-scripts-openrc"
+
+# specific to booted os
+sed -i 's|^#http://cdn.alpinelinux.org/v3.25/community|http://cdn.alpinelinux.org/v3.25/community|' /mnt/etc/apk/repositories
+apk --root /mnt update
+apk --root /mnt add ${APKS}
 
 # =========================================================
 # 
@@ -501,7 +646,7 @@ fi
 # unmount old file systems
 # !!! HINT !!!
 # comment to leave mounts intact for inspection
-# mount | awk '/\/mnt/ { print $3 }' | sort -r | xargs -I{} umount {}
+mount | awk '/\/mnt/ { print $3 }' | sort -r | xargs -I{} umount {}
 
 # This is the end, my friend
 sync

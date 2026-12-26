@@ -29,7 +29,8 @@ rc_add() {
 tmp="$(mktemp -d)"
 trap cleanup EXIT
 
-mkdir -p "$tmp"/etc
+mkdir -p "$tmp"/etc/apk "$tmp"/etc/conf.d "$tmp"/etc/crontabs "$tmp"/etc/docker "$tmp"/etc/init.d "$tmp"/etc/local.d "$tmp"/etc/msmtp "$tmp"/etc/network "$tmp"/etc/readynas/cups "$tmp"/etc/udev/rules.d "$tmp"/usr/local/sbin
+
 makefile root:root 0644 "$tmp"/etc/hostname <<EOF
 $HOSTNAME
 EOF
@@ -38,11 +39,17 @@ makefile root:root 0644 "$tmp"/etc/modules <<EOF
 btrfs
 raid0
 raid1
-raid5
+raid10
+raid456
 vfat
+nct6775
+it87
+ahci
+usb-storage
+uas
+nvme
 EOF
 
-mkdir -p "$tmp"/etc/network
 makefile root:root 0644 "$tmp"/etc/network/interfaces <<EOF
 auto lo
 iface lo inet loopback
@@ -54,12 +61,10 @@ auto eth1
 iface eth1 inet dhcp
 EOF
 
-mkdir -p "$tmp"/etc/apk
 makefile root:root 0644 "$tmp"/etc/apk/world <<EOF
 alpine-base
 EOF
 
-mkdir -p "$tmp"/etc/local.d
 # =------------------------------------------------------------=
 # Hello preseed script, my new friend.
 # =------------------------------------------------------------=
@@ -70,7 +75,6 @@ chmod 0755 $tmp/etc/local.d/preseed.start
 
 # =------------------------------------------------------------=
 # some readynas helpers
-mkdir -p "$tmp"/etc/readynas/cups
 cp ${MEBUILDROOT}/../template/cupsd.conf.template "$tmp"/etc/readynas/cups
 
 rc_add devfs sysinit
@@ -85,22 +89,623 @@ rc_add sysctl boot
 rc_add hostname boot
 rc_add bootmisc boot
 rc_add syslog boot
-# rc_add seedrng boot
-# rc_add swap boot
 
 # we want our preseed to run & have network while at it
 rc_add networking boot
-# !!! HINT !!!
-# comment to prevent automatic run of converter
-rc_add local boot
 
-# we still need to add acpid, sshd, and the like and add
-# the modules we need
-# rc_add acpid default
-# rc_add chronyd default
-# rc_add crond default
-# rc_add sshd default
+makefile root:root 0644 "$tmp"/etc/conf.d/nas-fan-control <<'EOF'
+SENSOR_DRIVER=auto
+HWMON_DEVICE=
+FAN_PWM=pwm1
+FAN_RPM_INPUT=fan1_input
+CPU_TEMP_INPUT=
+CPU_MIN_TEMP_C=40
+CPU_MAX_TEMP_C=75
+DISK_MIN_TEMP_C=35
+DISK_MAX_TEMP_C=60
+PWM_MIN=75
+PWM_MAX=255
+FAN_INTERVAL_SECONDS=10
+EOF
+
+makefile root:root 0750 "$tmp"/usr/local/sbin/nas-fan-control <<'EOF'
+#!/bin/sh
+set -eu
+
+CONFIG=/etc/conf.d/nas-fan-control
+if [ ! -r "$CONFIG" ]; then
+  echo "Missing fan-control config: $CONFIG" >&2
+  exit 1
+fi
+. "$CONFIG"
+
+fail() {
+  echo "nas-fan-control: $*" >&2
+  logger -t nas-fan-control "$*"
+  exit 1
+}
+
+is_uint() {
+  case "$1" in ''|*[!0-9]*) return 1 ;; esac
+  return 0
+}
+
+for value in "$CPU_MIN_TEMP_C" "$CPU_MAX_TEMP_C" "$DISK_MIN_TEMP_C" \
+  "$DISK_MAX_TEMP_C" "$PWM_MIN" "$PWM_MAX" "$FAN_INTERVAL_SECONDS"; do
+  is_uint "$value" || fail "Invalid numeric fan-control setting: $value"
+done
+[ "$CPU_MAX_TEMP_C" -gt "$CPU_MIN_TEMP_C" ] ||
+  fail "CPU_MAX_TEMP_C must exceed CPU_MIN_TEMP_C"
+[ "$DISK_MAX_TEMP_C" -gt "$DISK_MIN_TEMP_C" ] ||
+  fail "DISK_MAX_TEMP_C must exceed DISK_MIN_TEMP_C"
+[ "$PWM_MAX" -le 255 ] && [ "$PWM_MIN" -lt "$PWM_MAX" ] ||
+  fail "PWM settings must satisfy 0 <= PWM_MIN < PWM_MAX <= 255"
+[ "$FAN_INTERVAL_SECONDS" -gt 0 ] ||
+  fail "FAN_INTERVAL_SECONDS must be greater than zero"
+
+case "$SENSOR_DRIVER" in
+  auto|nct6775|it87) ;;
+  *) fail "SENSOR_DRIVER must be auto, nct6775, or it87" ;;
+esac
+case "$FAN_PWM" in pwm[0-9]*) ;; *) fail "Invalid FAN_PWM name" ;; esac
+case "$FAN_RPM_INPUT" in fan[0-9]*_input) ;; *) fail "Invalid FAN_RPM_INPUT name" ;; esac
+case "$CPU_TEMP_INPUT" in ''|temp[0-9]*_input) ;; *) fail "Invalid CPU_TEMP_INPUT name" ;; esac
+
+AUTO_DRIVER=$SENSOR_DRIVER
+if [ "$SENSOR_DRIVER" = nct6775 ]; then
+  modprobe nct6775 || fail "Could not load the nct6775 driver"
+elif [ "$SENSOR_DRIVER" = it87 ]; then
+  modprobe it87 || fail "Could not load the it87 driver"
+else
+  modprobe nct6775 2>/dev/null || :
+  for candidate in /sys/class/hwmon/hwmon*; do
+    [ -r "$candidate/name" ] || continue
+    chip_name=$(cat "$candidate/name") || continue
+    if [ "$chip_name" = nct6775 ] &&
+       [ -r "$candidate/$FAN_PWM" ] &&
+       [ -r "$candidate/${FAN_PWM}_enable" ] &&
+       [ -r "$candidate/$FAN_RPM_INPUT" ]; then
+      AUTO_DRIVER=nct6775
+      break
+    fi
+  done
+  if [ "$AUTO_DRIVER" = auto ]; then
+    modprobe it87 2>/dev/null || :
+    AUTO_DRIVER=it87
+  fi
+fi
+
+HWMON=
+if [ -n "$HWMON_DEVICE" ]; then
+  case "$HWMON_DEVICE" in /sys/class/hwmon/hwmon[0-9]*) ;; *)
+    fail "HWMON_DEVICE must be a /sys/class/hwmon/hwmonN path" ;;
+  esac
+  [ -d "$HWMON_DEVICE" ] || fail "Configured HWMON_DEVICE is unavailable"
+  HWMON=$HWMON_DEVICE
+else
+  for candidate in /sys/class/hwmon/hwmon*; do
+    [ -r "$candidate/name" ] || continue
+    chip_name=$(cat "$candidate/name") || fail "Could not read hwmon chip name"
+    case "$chip_name" in nct6775|it87*) ;; *) continue ;; esac
+    case "$AUTO_DRIVER:$chip_name" in
+      nct6775:nct6775|it87:it87*) ;;
+      *) continue ;;
+    esac
+    [ -r "$candidate/$FAN_PWM" ] && [ -r "$candidate/${FAN_PWM}_enable" ] &&
+      [ -r "$candidate/$FAN_RPM_INPUT" ] || continue
+    [ -z "$HWMON" ] || fail "More than one matching PWM sensor device found; set HWMON_DEVICE"
+    HWMON=$candidate
+  done
+fi
+[ -n "$HWMON" ] || fail "No supported nct6775/it87 PWM sensor device was found"
+[ -r "$HWMON/name" ] || fail "Could not read the selected hwmon chip name"
+CHIP_NAME=$(cat "$HWMON/name") || fail "Could not read the selected hwmon chip name"
+if [ "$SENSOR_DRIVER" = auto ] && [ -n "$HWMON_DEVICE" ]; then
+  case "$CHIP_NAME" in
+    nct6775) AUTO_DRIVER=nct6775 ;;
+    it87*) AUTO_DRIVER=it87 ;;
+    *) fail "HWMON_DEVICE is not an nct6775 or it87 sensor" ;;
+  esac
+fi
+case "$AUTO_DRIVER:$CHIP_NAME" in
+  nct6775:nct6775|it87:it87*) ;;
+  *) fail "Selected hwmon device does not match SENSOR_DRIVER" ;;
+esac
+[ -r "$HWMON/$FAN_PWM" ] && [ -r "$HWMON/${FAN_PWM}_enable" ] &&
+  [ -r "$HWMON/$FAN_RPM_INPUT" ] ||
+  fail "Configured PWM or fan-speed sensor is unavailable"
+[ -w "$HWMON/$FAN_PWM" ] && [ -w "$HWMON/${FAN_PWM}_enable" ] ||
+  fail "Configured PWM controls are not writable"
+printf '1\n' > "$HWMON/${FAN_PWM}_enable" ||
+  fail "Could not enable manual PWM control"
+printf '%s\n' "$PWM_MAX" > "$HWMON/$FAN_PWM" ||
+  fail "Could not set the initial full-fan failsafe"
+
+if [ -n "$CPU_TEMP_INPUT" ]; then
+  [ -r "$HWMON/$CPU_TEMP_INPUT" ] ||
+    fail "Configured CPU_TEMP_INPUT is unavailable"
+  CPU_TEMP_PATH=$HWMON/$CPU_TEMP_INPUT
+elif [ "$CHIP_NAME" = nct6775 ] && [ -r "$HWMON/temp7_input" ]; then
+  CPU_TEMP_PATH=$HWMON/temp7_input
+else
+  CPU_TEMP_PATH=
+  for input in "$HWMON"/temp*_input; do
+    [ -r "$input" ] || continue
+    label_file=${input%_input}_label
+    [ -r "$label_file" ] || continue
+    label=$(cat "$label_file" | tr '[:upper:]' '[:lower:]')
+    case "$label" in *cpu*|*core*|*package*)
+      [ -z "$CPU_TEMP_PATH" ] || fail "Multiple CPU temperature sensors found; set CPU_TEMP_INPUT"
+      CPU_TEMP_PATH=$input
+      ;;
+    esac
+  done
+fi
+[ -n "$CPU_TEMP_PATH" ] ||
+  fail "No unambiguous CPU temperature sensor found; set CPU_TEMP_INPUT"
+
+PWM_PATH=$HWMON/$FAN_PWM
+PWM_ENABLE_PATH=$HWMON/${FAN_PWM}_enable
+FAN_RPM_PATH=$HWMON/$FAN_RPM_INPUT
+
+read_temperatures() {
+  raw_cpu=$(cat "$CPU_TEMP_PATH") || return 1
+  is_uint "$raw_cpu" || return 1
+  CPU_TEMP_C=$raw_cpu
+  if [ "$CPU_TEMP_C" -gt 1000 ]; then
+    CPU_TEMP_C=$((CPU_TEMP_C / 1000))
+  fi
+
+  DISK_TEMP_C=
+  DISK_TEMP_SOURCE=
+  found_disk=0
+  seen_disks=' '
+  for member in /sys/block/md*/slaves/*; do
+    [ -e "$member" ] || continue
+    member_name=${member##*/}
+    disk_names=$(lsblk -s -n -r -o NAME,TYPE "/dev/$member_name" |
+      awk '$2 == "disk" {print $1}') || return 1
+    [ -n "$disk_names" ] || return 1
+    for disk_name in $disk_names; do
+      disk="/dev/$disk_name"
+      [ -b "$disk" ] || return 1
+      case "$seen_disks" in *" $disk "*) continue ;; esac
+      seen_disks="$seen_disks$disk "
+      found_disk=1
+      disk_temp=$(smartctl -j -A "$disk" 2>/dev/null |
+        jq -r '.temperature.current // .nvme_smart_health_information_log.temperature // empty' \
+          2>/dev/null) || disk_temp=
+      if ! is_uint "$disk_temp"; then
+        disk_temp=$(/sbin/hdparm -H "$disk" 2>/dev/null |
+          sed -nE 's/[^0-9]*([0-9]+).*/\1/p' | sort -nr | head -n 1)
+      fi
+      is_uint "$disk_temp" || return 1
+      if [ -z "$DISK_TEMP_C" ] || [ "$disk_temp" -gt "$DISK_TEMP_C" ]; then
+        DISK_TEMP_C=$disk_temp
+        DISK_TEMP_SOURCE=$disk
+      fi
+    done
+  done
+  [ "$found_disk" -eq 1 ] && [ -n "$DISK_TEMP_C" ] || return 1
+  FAN_RPM=$(cat "$FAN_RPM_PATH") || return 1
+  is_uint "$FAN_RPM" || return 1
+}
+
+if [ "${1:-}" = --check ]; then
+  echo "$CHIP_NAME PWM controls are ready"
+  exit 0
+fi
+
+failsafe_full_speed() {
+  set +e
+  printf '1\n' > "$PWM_ENABLE_PATH" 2>/dev/null
+  printf '%s\n' "$PWM_MAX" > "$PWM_PATH" 2>/dev/null
+}
+trap failsafe_full_speed EXIT
+trap 'exit 0' HUP INT TERM
+
+printf '1\n' > "$PWM_ENABLE_PATH" ||
+  fail "Could not enable manual PWM control"
+printf '%s\n' "$PWM_MAX" > "$PWM_PATH" ||
+  fail "Could not set the initial full-fan failsafe"
+
+while :; do
+  read_temperatures ||
+    fail "Sensor read failed; leaving fan at maximum PWM"
+
+  cpu_percent=$(((CPU_TEMP_C - CPU_MIN_TEMP_C) * 100 /
+    (CPU_MAX_TEMP_C - CPU_MIN_TEMP_C)))
+  disk_percent=$(((DISK_TEMP_C - DISK_MIN_TEMP_C) * 100 /
+    (DISK_MAX_TEMP_C - DISK_MIN_TEMP_C)))
+  speed_percent=$cpu_percent
+  [ "$disk_percent" -ge "$speed_percent" ] || speed_percent=$disk_percent
+  [ "$speed_percent" -ge 0 ] || speed_percent=0
+  [ "$speed_percent" -le 100 ] || speed_percent=100
+  pwm=$((PWM_MIN + (PWM_MAX - PWM_MIN) * speed_percent / 100))
+  printf '%s\n' "$pwm" > "$PWM_PATH" ||
+    fail "Could not set PWM; leaving fan at maximum"
+  logger -t nas-fan-control \
+    "chip=$CHIP_NAME cpu=${CPU_TEMP_C}C disk=${DISK_TEMP_C}C drive=$DISK_TEMP_SOURCE rpm=$FAN_RPM pwm=$pwm"
+  sleep "$FAN_INTERVAL_SECONDS"
+done
+EOF
+
+makefile root:root 0755 "$tmp"/etc/init.d/nas-fan-control <<'EOF'
+#!/sbin/openrc-run
+
+description="NAS hwmon fan control"
+command="/usr/local/sbin/nas-fan-control"
+command_background="yes"
+pidfile="/run/${RC_SVCNAME}.pid"
+
+depend() {
+  need modules localmount
+}
+
+start_pre() {
+  "$command" --check
+}
+EOF
+
+# !!! HINT !!!
+# Setup SMTP connection here
+makefile root:root 0600 "$tmp"/etc/msmtprc <<'EOF'
+defaults
+aliases /etc/aliases
+auth on
+tls on
+tls_starttls on
+tls_trust_file /etc/ssl/cert.pem
+account default
+host smtp.example.net
+port 587
+from nas@example.net
+user REPLACE_WITH_RELAY_USERNAME
+passwordeval "cat /etc/msmtp/relay-password"
+EOF
+
+# !!! HINT !!!
+# Setup Email to send to
+makefile root:root 0644 "$tmp"/etc/aliases <<'EOF'
+root: REPLACE_WITH_EXTERNAL_ALERT_ADDRESS
+EOF
+
+makefile root:root 0644 "$tmp"/etc/conf.d/nas-health-watch <<'EOF'
+DISK_MAX_TEMP_C=60
+SENSOR_MAX_TEMP_C=90
+EOF
+
+makefile root:root 0750 "$tmp"/etc/local.d/nas-health-watch <<'EOF'
+#!/bin/sh
+set -eu
+
+[ -r /etc/conf.d/nas-health-watch ] && . /etc/conf.d/nas-health-watch
+DISK_MAX_TEMP_C=${DISK_MAX_TEMP_C:-60}
+SENSOR_MAX_TEMP_C=${SENSOR_MAX_TEMP_C:-90}
+LOCK=/run/nas-health-watch.lock
+
+mkdir "$LOCK" 2>/dev/null || exit 0
+
+shutdown_started=0
+
+on_exit() {
+  rc=$?
+  rmdir "$LOCK" 2>/dev/null || :
+
+  if [ "$rc" -ne 0 ] && [ "$shutdown_started" -eq 0 ]; then
+    shutdown_with_alert "Health-watch script exited unexpectedly (status $rc)"
+  fi
+
+  return "$rc"
+}
+
+trap on_exit EXIT
+
+shutdown_delay_seconds() {
+  uptime_seconds=$(awk 'NR == 1 {print int($1)}' /proc/uptime 2>/dev/null) ||
+    uptime_seconds=
+  case "$uptime_seconds" in
+    ''|*[!0-9]*)
+      logger -t nas-health-watch "Cannot read uptime; using 300-second shutdown grace"
+      printf '300\n'
+      ;;
+    *)
+      if [ "$uptime_seconds" -lt 300 ]; then
+        logger -t nas-health-watch "Early-boot failure; applying 300-second shutdown grace"
+        printf '300\n'
+      else
+        printf '5\n'
+      fi
+      ;;
+  esac
+}
+
+shutdown_with_alert() {
+  shutdown_started=1
+
+  delay=$(shutdown_delay_seconds)
+  message="$1 (shutdown in ${delay}s)"
+  logger -t nas-health-watch "$message"
+  if ! printf 'To: root\nSubject: ReadyNAS shutdown alert\n\n%s\n' "$message" \
+      | /usr/sbin/sendmail -t; then
+    logger -t nas-health-watch "Alert email could not be sent"
+  fi
+  sync
+  sleep "$delay"
+  /sbin/shutdown -h now
+}
+
+found_array=0
+for array_path in /sys/block/md*; do
+  status="$array_path/md/degraded"
+  [ -r "$status" ] || continue
+  found_array=1
+  array=${array_path##*/}
+  degraded=$(cat "$status")
+  case "$degraded" in
+    ''|*[!0-9]*) shutdown_with_alert "Cannot read RAID health for /dev/$array" ;;
+    0) ;;
+    *) shutdown_with_alert "/dev/$array is degraded ($degraded missing member(s))" ;;
+  esac
+done
+[ "$found_array" -eq 1 ] ||
+  shutdown_with_alert "No md RAID arrays are available"
+mountpoint -q /data ||
+  shutdown_with_alert "Required data mount /data is unavailable"
+
+for disk in $(/usr/sbin/smartctl --scan 2>/dev/null | awk '{print $1}'); do
+  report=$(/usr/sbin/smartctl -j -H -A "$disk" 2>/dev/null || :)
+  health=$(printf '%s\n' "$report" | /usr/bin/jq -r '.smart_status.passed // empty' 2>/dev/null) || health=
+  if [ "$health" = false ]; then
+    shutdown_with_alert "$disk reports failed SMART health"
+  fi
+  temperature=$(printf '%s\n' "$report" | /usr/bin/jq -r '.temperature.current // empty' 2>/dev/null) || continue
+  case "$temperature" in ''|*[!0-9]*) continue ;; esac
+  if [ "$temperature" -ge "$DISK_MAX_TEMP_C" ]; then
+    shutdown_with_alert "$disk temperature is ${temperature}C (limit ${DISK_MAX_TEMP_C}C)"
+  fi
+done
+
+for input in /sys/class/hwmon/hwmon*/temp*_input; do
+  [ -r "$input" ] || continue
+  raw=$(cat "$input")
+  case "$raw" in ''|*[!0-9]*) continue ;; esac
+  temperature=$((raw / 1000))
+  if [ "$temperature" -ge "$SENSOR_MAX_TEMP_C" ] &&
+     [ "$temperature" -ne 127 ]; then
+    shutdown_with_alert "$input reports ${temperature}C (limit ${SENSOR_MAX_TEMP_C}C)"
+  fi
+done
+EOF
+
+makefile root:root 0750 "$tmp"/etc/local.d/mdadm-alert <<'EOF'
+#!/bin/sh
+set -eu
+
+shutdown_delay_seconds() {
+  uptime_seconds=$(awk 'NR == 1 {print int($1)}' /proc/uptime 2>/dev/null) ||
+    uptime_seconds=
+  case "$uptime_seconds" in
+    ''|*[!0-9]*)
+      logger -t mdadm-alert "Cannot read uptime; using 300-second shutdown grace"
+      printf '300\n'
+      ;;
+    *)
+      if [ "$uptime_seconds" -lt 300 ]; then
+        logger -t mdadm-alert "Early-boot failure; applying 300-second shutdown grace"
+        printf '300\n'
+      else
+        printf '5\n'
+      fi
+      ;;
+  esac
+}
+
+event=${1:-unknown}
+array=${2:-unknown}
+component=${3:-}
+case "$event" in
+  Fail|FailSpare|DegradedArray|DeviceDisappeared)
+    delay=$(shutdown_delay_seconds)
+    message="mdadm event $event on $array ${component:-} (shutdown in ${delay}s)"
+    logger -t mdadm-alert "$message"
+    if ! printf 'To: root\nSubject: ReadyNAS RAID failure\n\n%s\n' "$message" \
+        | /usr/sbin/sendmail -t; then
+      logger -t mdadm-alert "Alert email could not be sent"
+    fi
+    sync
+    sleep "$delay"
+    /sbin/shutdown -h now
+    ;;
+esac
+EOF
+
+makefile root:root 0750 "$tmp"/usr/local/sbin/btrfs-snapshot <<'EOF'
+#!/bin/sh
+set -eu
+
+fail() {
+  echo "btrfs-snapshot: $*" >&2
+  exit 1
+}
+
+[ "$(id -u)" -eq 0 ] || fail "run as root"
+[ "$#" -eq 1 ] || fail "usage: btrfs-snapshot /data/<subvolume>"
+
+mountpoint -q /data || fail "/data is not mounted"
+
+source=$(realpath -e "$1") || fail "source path does not exist: $1"
+
+case "$source" in
+  /data|/data/*) ;;
+  *) fail "source must be /data or inside /data" ;;
+esac
+
+case "$source" in
+  /data/.rnx-snapshots|/data/.rnx-snapshots/*)
+    fail "refusing to snapshot the fallback snapshot directory"
+    ;;
+esac
+
+[ -d "$source" ] || fail "source is not a directory: $source"
+
+btrfs subvolume show "$source" >/dev/null 2>&1 ||
+  fail "source is not a Btrfs subvolume root: $source"
+
+# Prefer a Snapper-style .snapshots directory only if it is a subvolume.
+SNAPSHOTS="$source/.snapshots"
+
+if [ -L "$SNAPSHOTS" ]; then
+  fail "refusing symlinked snapshot directory: $SNAPSHOTS"
+fi
+
+if [ ! -d "$SNAPSHOTS" ] ||
+   ! btrfs subvolume show "$SNAPSHOTS" >/dev/null 2>&1; then
+  SNAPSHOTS=/data/.rnx-snapshots
+fi
+
+[ ! -L "$SNAPSHOTS" ] ||
+  fail "refusing symlinked snapshot directory: $SNAPSHOTS"
+
+if [ -e "$SNAPSHOTS" ] && [ ! -d "$SNAPSHOTS" ]; then
+  fail "snapshot path exists and is not a directory: $SNAPSHOTS"
+fi
+
+if [ "$SNAPSHOTS" = /data/.rnx-snapshots ]; then
+  if [ "$source" = /data ]; then
+    # The destination must be a separate subvolume, not an ordinary
+    # directory inside the source subvolume.
+    btrfs subvolume show "$SNAPSHOTS" >/dev/null 2>&1 ||
+      fail "$SNAPSHOTS must already exist as a separate Btrfs subvolume when source is /data"
+  else
+    # For a child source subvolume, this fallback is outside the source.
+    [ -d "$SNAPSHOTS" ] || mkdir "$SNAPSHOTS" ||
+      fail "could not create snapshot directory: $SNAPSHOTS"
+  fi
+fi
+
+STAMP=$(date +%Y%m%d-%H%M%S)-$$
+DEST="$SNAPSHOTS/$STAMP-${source##*/}"
+
+if ! btrfs subvolume snapshot -r "$source" "$DEST"; then
+  fail "snapshot failed for $source"
+fi
+
+printf 'Created read-only snapshot: %s\n' "$DEST"
+EOF
+
+makefile root:root 0644 "$tmp"/etc/udev/rules.d/90-rnx-usb.rules <<'EOF'
+ACTION=="add", SUBSYSTEM=="block", ENV{DEVTYPE}=="partition", ENV{ID_BUS}=="usb", RUN+="/usr/local/sbin/rnx-usb-hotplug add %E{DEVNAME}"
+ACTION=="remove", SUBSYSTEM=="block", ENV{DEVTYPE}=="partition", ENV{ID_BUS}=="usb", RUN+="/usr/local/sbin/rnx-usb-hotplug remove %E{DEVNAME}"
+EOF
+
+makefile root:root 0750 "$tmp"/usr/local/sbin/rnx-usb-hotplug <<'EOF'
+#!/bin/sh
+set -eu
+
+action=${1:-}
+device=${2:-}
+case "$action" in add|remove) ;; *) exit 2 ;; esac
+case "$device" in /dev/*) ;; *) exit 2 ;; esac
+name=${device##*/}
+case "$name" in ''|*[!A-Za-z0-9]*) exit 2 ;; esac
+mount_dir="/media/usb/$name"
+
+log() {
+  logger -t rnx-usb-hotplug "$*"
+}
+
+if [ "$action" = remove ]; then
+  if mountpoint -q "$mount_dir"; then
+    if ! umount "$mount_dir"; then
+      log "Could not unmount $device from $mount_dir because it is busy"
+      exit 1
+    fi
+  fi
+  rmdir "$mount_dir" 2>/dev/null || :
+  exit 0
+fi
+
+[ -b "$device" ] || exit 0
+udevadm info --query=property --name="$device" 2>/dev/null |
+  grep -qx 'ID_BUS=usb' || exit 0
+
+device_real=$(readlink -f "$device") || exit 1
+uuid=$(blkid -s UUID -o value "$device" 2>/dev/null || :)
+label=$(blkid -s LABEL -o value "$device" 2>/dev/null || :)
+while read -r source target fstype options dump pass remainder; do
+  case "$source" in ''|\#*) continue ;; esac
+  case "$source" in
+    /dev/*)
+      source_real=$(readlink -f "$source" 2>/dev/null || :)
+      [ "$source_real" = "$device_real" ] && exit 0
+      ;;
+    UUID=*)
+      [ -n "$uuid" ] && [ "${source#UUID=}" = "$uuid" ] && exit 0
+      ;;
+    LABEL=*)
+      [ -n "$label" ] && [ "${source#LABEL=}" = "$label" ] && exit 0
+      ;;
+    PARTUUID=*)
+      partuuid=$(blkid -s PARTUUID -o value "$device" 2>/dev/null || :)
+      [ -n "$partuuid" ] && [ "${source#PARTUUID=}" = "$partuuid" ] && exit 0
+      ;;
+  esac
+done < /etc/fstab
+
+[ ! -L /media/usb ] || {
+  log "Refusing symlinked mount root /media/usb"
+  exit 1
+}
+mkdir -p /media/usb
+[ ! -L "$mount_dir" ] || {
+  log "Refusing symlinked mountpoint $mount_dir"
+  exit 1
+}
+mkdir -p "$mount_dir"
+mountpoint -q "$mount_dir" && exit 0
+if find "$mount_dir" -mindepth 1 -print -quit | grep -q .; then
+  log "Refusing to mount over non-empty directory $mount_dir"
+  exit 1
+fi
+fstype=$(blkid -s TYPE -o value "$device" 2>/dev/null || :)
+case "$fstype" in
+  ext2|ext3|ext4|vfat|exfat|ntfs) ;;
+  *) rmdir "$mount_dir" 2>/dev/null || :; exit 0 ;;
+esac
+if [ "$fstype" = vfat ] || [ "$fstype" = exfat ] || [ "$fstype" = ntfs ]; then
+  mount -t "$fstype" -o rw,nosuid,nodev,noexec "$device" "$mount_dir"
+else
+  mount -t "$fstype" -o rw,nosuid,nodev,noexec "$device" "$mount_dir"
+fi || {
+  rmdir "$mount_dir" 2>/dev/null || :
+  log "Could not mount $device"
+  exit 1
+}
+log "Mounted $device at $mount_dir"
+EOF
+
+makefile root:root 0600 "$tmp"/etc/crontabs/root <<'EOF'
+* * * * * /etc/local.d/nas-health-watch
+EOF
+
+# common services mainly post seed or seed crash out
+rc_add swap boot
+rc_add mdadm-raid boot
+rc_add acpid default
+rc_add crond default
 # rc_add samba default
+# rc_add docker default
+# rc_add cups default
+# rc_add sane default
+# rc_add nftables default
+rc_add nas-fan-control default
+rc_add mdadm default
+rc_add sshd default
+
+# !!! HINT !!!
+# comment to prevent automate run of converter
+rc_add local boot
 
 rc_add mount-ro shutdown
 rc_add killprocs shutdown
