@@ -325,7 +325,7 @@ if test ! -d /tmp/tmp_data/rnos.bak/etc; then
   cp /tmp/tmp_os/etc/hostname /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup host name"
   cp /tmp/tmp_os/etc/resolv.conf /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup resolv"
   cp /tmp/tmp_os/etc/timezone /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup timezone"
-  cp /tmp/tmp_os/etc/network/interfaces /tmp/tmp_data/rnos.bak/etc/network/ || fail "Failed to backup network"
+  cp /tmp/tmp_os/etc/network/interfaces /tmp/tmp_data/rnos.bak/etc/network/ || echo "Failed to backup network"
   cp /tmp/tmp_os/etc/passwd /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup passwd"
   cp /tmp/tmp_os/etc/group /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup group"
   
@@ -573,18 +573,18 @@ mount -t btrfs -o subvolid=5 "$ROOTDEV" /mnt ||
 mkdir -p /mnt/data /mnt/boot /mnt/apps /mnt/home || fail "Cannot create mount point directories"
 mount "/dev/${USBDISK}1" /mnt/boot ||
   fail "Cannot mount the internal USB boot partition at /mnt/boot"
-mount -t btrfs -o ro,nologreplay,subvolid=5 "$DATADEV" /mnt/data ||
+mount -t btrfs -o ro,subvolid=5 "$DATADEV" /mnt/data ||
   fail "Cannot mount the data array read-only under /mnt/data"
-mount -t btrfs -o ro,nologreplay,subvol=.apps "$DATADEV" /mnt/apps ||
+mount -t btrfs -o ro,subvol=.apps "$DATADEV" /mnt/apps ||
   fail "Cannot mount the apps array read-only under /mnt/apps"
 mount -t btrfs -o subvol=/home "$DATADEV" /mnt/home ||
   fail "Cannot mount the apps array read-only under /mnt/home"
 
 # delete old stuff to make some room otherwise we may run into
 # problems on ReadyNAS systems with only 128 MB of boot storage
-# keeping basic boot files currently incase they are needed for ReadyNAS recovery process
+# keeping basic boot file for safety sake
 find /mnt/boot -mindepth 1 -maxdepth 1 \
-  ! -name 'ldlinux.sys' ! -name 'syslinux.cfg' ! -name 'kernel' ! -name 'initrd.gz' \
+  ! -name 'ldlinux.sys' \
   -exec rm -rf -- {} +
 
 setup-disk -m sys /mnt ||
@@ -605,7 +605,44 @@ OSTAB=$(printf '%s\n' "$OSUUID" | sed 's/"//g')
 echo "Found $OSTAB for new root partition"
 sed -i "/root=UUID=[^ ]*/! s/root=[^ ]*/root=$OSTAB/" /mnt/boot/extlinux.conf
 
-# reduce disc needs
+# not all devices came out with UUID so bulk loop
+tmp=$(mktemp) || fail "Unable to make temp fstab"
+
+while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+        ''|\#*) printf '%s\n' "$line" >> "$tmp"; continue ;;
+    esac
+
+    # Change a standalone "ro" mount option to "rw".
+    line=$(printf '%s\n' "$line" |
+        sed -E 's/(^|[[:space:],])ro([[:space:],]|$)/\1rw\2/g')
+
+    # Split off the first whitespace-delimited field (the source device).
+    rest=${line#"${line%%[!	 ]*}"}
+    src=${rest%%[	 ]*}
+
+    case "$src" in
+        /dev/md*)
+            uuid=$(blkid -s UUID -o value "$src" 2>/dev/null) || uuid=
+            if [ -n "$uuid" ]; then
+                # Replace the source field; keep the remainder of the line.
+                tail=${rest#"$src"}
+                printf 'UUID=%s%s\n' "$uuid" "$tail" >> "$tmp"
+            else
+                printf '%s\n' "$line" >> "$tmp"
+                echo "No UUID found for $src; left unchanged" >&2
+            fi
+            ;;
+        *)
+            printf '%s\n' "$line" >> "$tmp"
+            ;;
+    esac
+done < /etc/fstab
+
+cat "$tmp" > /etc/fstab
+rm -f "$tmp"
+
+# Reduce disk needs
 echo "tmpfs         /tmp            tmpfs   nosuid,nodev  0   0" >> /mnt/etc/fstab
 
 # --------------------------------------------------------
