@@ -325,7 +325,7 @@ if test ! -d /tmp/tmp_data/rnos.bak/etc; then
   cp /tmp/tmp_os/etc/hostname /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup host name"
   cp /tmp/tmp_os/etc/resolv.conf /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup resolv"
   cp /tmp/tmp_os/etc/timezone /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup timezone"
-  cp /tmp/tmp_os/etc/network/interfaces /tmp/tmp_data/rnos.bak/etc/network/ || fail "Failed to backup network"
+  cp /tmp/tmp_os/etc/network/interfaces /tmp/tmp_data/rnos.bak/etc/network/ || echo "Failed to backup network"
   cp /tmp/tmp_os/etc/passwd /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup passwd"
   cp /tmp/tmp_os/etc/group /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup group"
   
@@ -573,18 +573,18 @@ mount -t btrfs -o subvolid=5 "$ROOTDEV" /mnt ||
 mkdir -p /mnt/data /mnt/boot /mnt/apps /mnt/home || fail "Cannot create mount point directories"
 mount "/dev/${USBDISK}1" /mnt/boot ||
   fail "Cannot mount the internal USB boot partition at /mnt/boot"
-mount -t btrfs -o ro,nologreplay,subvolid=5 "$DATADEV" /mnt/data ||
+mount -t btrfs -o ro,subvolid=5 "$DATADEV" /mnt/data ||
   fail "Cannot mount the data array read-only under /mnt/data"
-mount -t btrfs -o ro,nologreplay,subvol=.apps "$DATADEV" /mnt/apps ||
+mount -t btrfs -o ro,subvol=.apps "$DATADEV" /mnt/apps ||
   fail "Cannot mount the apps array read-only under /mnt/apps"
 mount -t btrfs -o subvol=/home "$DATADEV" /mnt/home ||
   fail "Cannot mount the apps array read-only under /mnt/home"
 
 # delete old stuff to make some room otherwise we may run into
 # problems on ReadyNAS systems with only 128 MB of boot storage
-# keeping basic boot files currently incase they are needed for ReadyNAS recovery process
+# keeping basic boot file for safety sake
 find /mnt/boot -mindepth 1 -maxdepth 1 \
-  ! -name 'ldlinux.sys' ! -name 'syslinux.cfg' ! -name 'kernel' ! -name 'initrd.gz' \
+  ! -name 'ldlinux.sys' \
   -exec rm -rf -- {} +
 
 setup-disk -m sys /mnt ||
