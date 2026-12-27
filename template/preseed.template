@@ -605,6 +605,39 @@ OSTAB=$(printf '%s\n' "$OSUUID" | sed 's/"//g')
 echo "Found $OSTAB for new root partition"
 sed -i "/root=UUID=[^ ]*/! s/root=[^ ]*/root=$OSTAB/" /mnt/boot/extlinux.conf
 
+# not all devices came out with UUID so bulk loop
+tmp=$(mktemp) || fail "Unable to make temp fstab"
+
+while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+        ''|\#*) printf '%s\n' "$line" >> "$tmp"; continue ;;
+    esac
+
+    # Split off the first whitespace-delimited field (the source device).
+    rest=${line#"${line%%[!	 ]*}"}
+    src=${rest%%[	 ]*}
+
+    case "$src" in
+        /dev/md*)
+            uuid=$(blkid -s UUID -o value "$src" 2>/dev/null) || uuid=
+            if [ -n "$uuid" ]; then
+                # Replace the source field; keep the remainder of the line.
+                tail=${rest#"$src"}
+                printf 'UUID=%s%s\n' "$uuid" "$tail" >> "$tmp"
+            else
+                printf '%s\n' "$line" >> "$tmp"
+                echo "No UUID found for $src; left unchanged" >&2
+            fi
+            ;;
+        *)
+            printf '%s\n' "$line" >> "$tmp"
+            ;;
+    esac
+done < /etc/fstab
+
+cat "$tmp" > /etc/fstab
+rm -f "$tmp"
+
 # reduce disc needs
 echo "tmpfs         /tmp            tmpfs   nosuid,nodev  0   0" >> /mnt/etc/fstab
 
