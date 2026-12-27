@@ -30,6 +30,8 @@ Creates an ISO image for an automated installer that replaces ReadyNAS OS with
 
 ## Quick Start / Usage
 
+If you want to jump right into the fry just grab the Apline 3.18 ISO image from [Releases](https://github.com/RustyDust/readynas-alpine/releases)
+
 Follow the procedure to boot your ReadyNAS from that stick as
 outlined in [NETGEAR Support: How do I use the USB Recovery Tool on my ReadyNAS OS 6 storage system?](USBRecovery.md).
 
