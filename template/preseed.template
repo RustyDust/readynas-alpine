@@ -613,6 +613,10 @@ while IFS= read -r line || [ -n "$line" ]; do
         ''|\#*) printf '%s\n' "$line" >> "$tmp"; continue ;;
     esac
 
+    # Change a standalone "ro" mount option to "rw".
+    line=$(printf '%s\n' "$line" |
+        sed -E 's/(^|[[:space:],])ro([[:space:],]|$)/\1rw\2/g')
+
     # Split off the first whitespace-delimited field (the source device).
     rest=${line#"${line%%[!	 ]*}"}
     src=${rest%%[	 ]*}
@@ -638,7 +642,7 @@ done < /etc/fstab
 cat "$tmp" > /etc/fstab
 rm -f "$tmp"
 
-# reduce disc needs
+# Reduce disk needs
 echo "tmpfs         /tmp            tmpfs   nosuid,nodev  0   0" >> /mnt/etc/fstab
 
 # --------------------------------------------------------
