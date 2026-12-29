@@ -48,7 +48,7 @@ it's done it will finish the conversion with a reboot. You then have an converte
 
 ### Things to note:
 
-1. **Installed apps are disabled**
+1) **Installed apps are disabled**
 
    As noted above, apps previously installed on the ReadyNAS are transferred to the converted system
    but they are **disabled**. The reason for this is that Alpine doesn't use [systemd](https://systemd.io)
@@ -56,7 +56,7 @@ it's done it will finish the conversion with a reboot. You then have an converte
    To convert between these systems automatically is nearly impossible so it's left as an eductational
    task for the user.
 
-1. **Passwords aren't preserved/transferred**
+1) **Passwords aren't preserved/transferred**
 
    Because of the differences in user and group manangement it is not easy to transfer password between
    different Linux distributions, even when doing an in-place switch. Thus, the current approach is:
@@ -75,7 +75,7 @@ it's done it will finish the conversion with a reboot. You then have an converte
    Either way, s ince the passwords aren't transferred _**users must login once using ssh to set an
    individual password**_.
 
-1. **No web interface (yet?)**
+1) **No web interface (yet?)**
 
    The converted system will only provide the raw services like SMB, ssh, FTP and the like but no
    web based interface to manage those. Might come later as a Golang tool or whatever. I don't know yet.
@@ -112,32 +112,32 @@ If you want to use the converter you will need to roll your own ISO, no precompi
 
 #### As user `root`
 
-1. Login to your Alpine box as user `root`
-1. clone this repo:
+1) Login to your Alpine box as user `root`
+1) clone this repo:
 
    `git clone https://github.com/RustyDust/readynas-alpine`
 
-1. run the script to create the build user (optional if you already have one):
+1) run the script to create the build user (optional if you already have one):
 
    `root_user/create_build_user.sh`
 
-1. switch to the build user:
+1) switch to the build user:
 
    `su - build`
 
 #### As the build user
 
-1. check out the repo again (yeah, I know ...)
+1) check out the repo again (yeah, I know ...)
 
    `git clone https://github.com/RustyDust/readynas-alpine`
 
-1. make necessary/intended changes to
+1) make necessary/intended changes to
    - `template/genapkovl.template`
    - `template/preseed.template`
 
    **Note:** For debugging have a look at the code sections marked with `!!! HINT !!!`
 
-1. When done, run the script to generate the ISO
+1) When done, run the script to generate the ISO
 
    ```bash
    cd build_user
@@ -152,13 +152,13 @@ It should be possible to write the generated ISO directly to the USB block devic
 such as `cp alpine-rnos*.iso /dev/sdN` then boot into this on your ReadyNAS.
 However, if this doesnt work the alternative is below;
 
-1. Generate a ReadyNAS USB recovery device in Windows as per the recovery [here](USBRecovery.md)
+1) Generate a ReadyNAS USB recovery device in Windows as per the recovery [here](USBRecovery.md)
 
-1. Extract the contents of the `alpine-rnos*.iso` ISO onto the new USB recovery FAT partition
+1) Extract the contents of the `alpine-rnos*.iso` ISO onto the new USB recovery FAT partition
 
-1. Within this USB drive, copy the content of `boot/syslinux` to the root level of this drive
+1) Within this USB drive, copy the content of `boot/syslinux` to the root level of this drive
 
-1. Again within this USB, update the `SYSLINUX.cfg` in the root level of this drive to point to the Alpine
+1) Again within this USB, update the `SYSLINUX.cfg` in the root level of this drive to point to the Alpine
    kernel, initrd etc (details can be seen in `boot/` but it will need the older `append initrd=` approach)
 
 ## Submitting patches
