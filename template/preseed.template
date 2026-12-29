@@ -677,6 +677,13 @@ find /mnt/boot -mindepth 1 -maxdepth 1 \
 setup-disk -m sys /mnt ||
   fail "setup-disk failed"
 
+# increase logging on mdadm
+sed -i \
+  -e 's/--quiet/--verbose/g' \
+  -e '/mdadm --stop/s#$# >>/var/log/mdadm-assemble.log 2>&1#' \
+  -e '/mdadm --assemble/s#$# >>/var/log/mdadm-assemble.log 2>&1#' \
+  /mnt/etc/init.d/mdadm-raid
+
 # Alpine now installs as UUID in extlinux and fstab so only failsafe fix extlinux
 # --------------------------------------------------------
 # Fix root= in /boot/extlinux.conf to use UUID instead
