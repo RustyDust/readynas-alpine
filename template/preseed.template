@@ -1,4 +1,6 @@
 #!/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
 set -e
 
 # Headless install of Alpine 3.25 from the booted live environment to ReadyNAS
@@ -102,6 +104,19 @@ fail() {
     
     # Prevent recursive EXIT handling
     trap - EXIT
+
+    # Disable firewall rules so SSH remains available for headless recovery.
+    for firewall in iptables ip6tables; do
+        rc-service "$firewall" stop || true
+        rc-update del "$firewall" boot || true
+        if command -v "$firewall" >/dev/null 2>&1; then
+            "$firewall" -P INPUT ACCEPT || true
+            "$firewall" -P FORWARD ACCEPT || true
+            "$firewall" -P OUTPUT ACCEPT || true
+            "$firewall" -F || true
+            "$firewall" -X || true
+        fi
+    done
     
     apk update || true
     apk add openssh nano || true
@@ -523,6 +538,74 @@ else
   rc-update del avahi-daemon || true
 fi
 
+# Build the persistent firewall rules for the services enabled above.
+firewall_extra=$(mktemp) || fail "Unable to create temporary firewall rules"
+
+allow_firewall_port() {
+  case "$1" in tcp|udp) ;; *) fail "Invalid firewall protocol: $1" ;; esac
+  printf '%s\n' "-A INPUT -p $1 --dport $2 -m conntrack --ctstate NEW -j ACCEPT" \
+    >> "$firewall_extra" ||
+    fail "Unable to add firewall rule for $1/$2"
+}
+
+if test "${NFS}" = "1"; then
+  for protocol in tcp udp; do
+    for port in 111 2049 20048 32765:32768; do
+      allow_firewall_port "$protocol" "$port"
+    done
+  done
+fi
+
+if test "${PROFTPD}" = "1"; then
+  allow_firewall_port tcp 20
+  allow_firewall_port tcp 21
+fi
+
+if test "${SAMBA}" = "1"; then
+  allow_firewall_port udp 137
+  allow_firewall_port udp 138
+  allow_firewall_port tcp 139
+  allow_firewall_port tcp 445
+fi
+
+if test "${RSYNC}" = "1"; then
+  allow_firewall_port tcp 873
+fi
+
+if test "${SNMPD}" = "1"; then
+  allow_firewall_port udp 161
+fi
+
+if test "${AVAHI}" = "1"; then
+  allow_firewall_port udp 5353
+fi
+
+for rules_file in /etc/iptables/rules-save /etc/iptables/rules6-save; do
+  rules_tmp=$(mktemp) || fail "Unable to create temporary firewall configuration"
+  awk -v extra="$firewall_extra" '
+    $0 == "# ReadyNAS service ports begin" {
+      print
+      in_service_ports = 1
+      next
+    }
+    $0 == "# ReadyNAS service ports end" {
+      while ((getline rule < extra) > 0) print rule
+      close(extra)
+      print
+      in_service_ports = 0
+      next
+    }
+    in_service_ports { next }
+    { print }
+  ' "$rules_file" > "$rules_tmp" ||
+    fail "Unable to generate $rules_file"
+  mv "$rules_tmp" "$rules_file" ||
+    fail "Unable to install firewall rules in $rules_file"
+done
+rm -f "$firewall_extra"
+rc-update add iptables boot || fail "Unable to enable the IPv4 firewall"
+rc-update add ip6tables boot || fail "Unable to enable the IPv6 firewall"
+
 # let's start cups and have it listen on all ports
 # sed -i -e 's/^Listen localhost:631/Listen 631/g' /etc/cups/cupsd.conf
 # sed -i -e 's/^\(IdleExitTimeout.*\)/# \1/g' /etc/cups/cupsd.conf
@@ -559,6 +642,10 @@ if test "$LOGONLY" = "1"; then
   # log only mode so exit and remain in the live system ready for someone to analyse the tmp log enabling sshd etc
   fail "Log-only test mode ended, no destructive progression"
 fi
+
+# Keep the custom helpers from the live overlay in the installed system.
+lbu include usr/local/sbin ||
+  fail "Could not include custom helpers in the installed system"
 
 # =========================================================
 # 
@@ -621,6 +708,31 @@ while IFS= read -r line || [ -n "$line" ]; do
     rest=${line#"${line%%[!	 ]*}"}
     src=${rest%%[	 ]*}
 
+    source_device=
+    case "$src" in
+        /dev/md[0-9]*) source_device=$src ;;
+        UUID=*)
+            source_device=$(blkid -U "${src#UUID=}" 2>/dev/null) ||
+                source_device=
+            ;;
+        LABEL=*)
+            source_device=$(blkid -L "${src#LABEL=}" 2>/dev/null) ||
+                source_device=
+            ;;
+    esac
+    case "$source_device" in
+        /dev/md[0-9]*)
+            options=$(printf '%s\n' "$line" | awk '{print $4}')
+            case ",$options," in
+                *,noatime,*) ;;
+                *)
+                    line=$(printf '%s\n' "$line" |
+                        sed -E 's/^(([^[:space:]]+[[:space:]]+){3})([^[:space:]]+)/\1\3,noatime/')
+                    ;;
+            esac
+            ;;
+    esac
+
     case "$src" in
         /dev/md*)
             uuid=$(blkid -s UUID -o value "$src" 2>/dev/null) || uuid=
@@ -637,13 +749,19 @@ while IFS= read -r line || [ -n "$line" ]; do
             printf '%s\n' "$line" >> "$tmp"
             ;;
     esac
-done < /etc/fstab
+done < /mnt/etc/fstab
 
-cat "$tmp" > /etc/fstab
+cat "$tmp" > /mnt/etc/fstab
 rm -f "$tmp"
 
-# Reduce disk needs
-echo "tmpfs         /tmp            tmpfs   nosuid,nodev  0   0" >> /mnt/etc/fstab
+# Keep temporary files and volatile logs in memory without duplicating fstab entries.
+if ! awk '$1 !~ /^#/ && $2 == "/tmp" { found = 1 } END { exit !found }' /mnt/etc/fstab; then
+  echo "tmpfs         /tmp            tmpfs   nosuid,nodev  0   0" >> /mnt/etc/fstab
+fi
+if ! awk '$1 !~ /^#/ && $2 == "/var/log" { found = 1 } END { exit !found }' /mnt/etc/fstab; then
+  echo "tmpfs         /var/log        tmpfs   nosuid,nodev,noexec,mode=0755,size=32m  0   0" \
+    >> /mnt/etc/fstab
+fi
 
 # --------------------------------------------------------
 # set flag for first boot
@@ -662,11 +780,11 @@ fi
 
 # apks to bake into the ISO
 APKS="avahi btrfs-progs ca-certificates coreutils cups cups-filters curl"
-APKS="${APKS} dhcpcd docker docker-openrc dosfstools e2fsprogs epson-inkjet-printer-escpr exfatprogs gawk hdparm iptables jq"
+APKS="${APKS} dhcpcd docker docker-openrc dosfstools e2fsprogs epson-inkjet-printer-escpr exfatprogs gawk hdparm iptables iptables-openrc jq"
 APKS="${APKS} lm-sensors lvm2"
-APKS="${APKS} lm-sensors-fancontrol mc mdadm mdadm-openrc msmtp nano nftables net-snmp nfs-utils ntfs-3g"
-APKS="${APKS} nftables-openrc nvme-cli openssh parted proftpd quota-tools rsync samba sane sane-backends shadow"
-APKS="${APKS} smartmontools util-linux vim"
+APKS="${APKS} lm-sensors-fancontrol mc mdadm mdadm-openrc msmtp nano net-snmp nfs-utils ntfs-3g"
+APKS="${APKS} nvme-cli openssh parted proftpd quota-tools rsync samba sane sane-backends shadow"
+APKS="${APKS} smartmontools smartmontools-openrc util-linux vim"
 APKS="${APKS} eudev eudev-openrc mdadm-udev udev-init-scripts udev-init-scripts-openrc"
 
 # specific to booted os

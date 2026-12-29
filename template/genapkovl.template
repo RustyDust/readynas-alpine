@@ -1,4 +1,6 @@
 #!/bin/sh -e
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
 PWD=`pwd`
 echo ${PWD}
 
@@ -29,7 +31,7 @@ rc_add() {
 tmp="$(mktemp -d)"
 trap cleanup EXIT
 
-mkdir -p "$tmp"/etc/apk "$tmp"/etc/conf.d "$tmp"/etc/crontabs "$tmp"/etc/docker "$tmp"/etc/init.d "$tmp"/etc/local.d "$tmp"/etc/msmtp "$tmp"/etc/network "$tmp"/etc/readynas/cups "$tmp"/etc/udev/rules.d "$tmp"/usr/local/sbin
+mkdir -p "$tmp"/etc/apk "$tmp"/etc/conf.d "$tmp"/etc/crontabs "$tmp"/etc/docker "$tmp"/etc/init.d "$tmp"/etc/iptables "$tmp"/etc/local.d "$tmp"/etc/msmtp "$tmp"/etc/network "$tmp"/etc/profile.d "$tmp"/etc/readynas/cups "$tmp"/etc/udev/rules.d "$tmp"/usr/local/sbin
 
 makefile root:root 0644 "$tmp"/etc/hostname <<EOF
 $HOSTNAME
@@ -48,6 +50,14 @@ ahci
 usb-storage
 uas
 nvme
+EOF
+
+makefile root:root 0644 "$tmp"/etc/sysctl.conf <<'EOF'
+vm.swappiness=1
+vm.dirty_background_ratio=80
+vm.dirty_ratio=90
+vm.vfs_cache_pressure=10
+vm.dirty_writeback_centisecs=1500
 EOF
 
 makefile root:root 0644 "$tmp"/etc/network/interfaces <<EOF
@@ -93,6 +103,274 @@ rc_add syslog boot
 # we want our preseed to run & have network while at it
 rc_add networking boot
 
+makefile root:root 0750 "$tmp"/usr/local/sbin/nas-disk-identities <<'EOF'
+#!/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+set -eu
+
+device=${1:-}
+case "$device" in
+  /dev/*) ;;
+  *) device="/dev/$device" ;;
+esac
+[ -b "$device" ] || exit 1
+
+rows=$(lsblk -s -n -r -o NAME,TYPE,SERIAL "$device") || exit 1
+printf '%s\n' "$rows" |
+  awk '$2 == "disk" {
+    serial = $3
+    if (serial == "") serial = "unavailable"
+    printf "  /dev/%s (serial %s)\n", $1, serial
+    found = 1
+  } END { if (!found) exit 1 }'
+EOF
+
+makefile root:root 0750 "$tmp"/usr/local/sbin/nas-disk-status <<'EOF'
+#!/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+set -eu
+
+is_uint() {
+  case "$1" in ''|*[!0-9]*) return 1 ;; esac
+  return 0
+}
+
+found_disk=0
+seen_disks=' '
+for member in /sys/block/md*/slaves/*; do
+  [ -e "$member" ] || continue
+  member_name=${member##*/}
+  disk_names=$(lsblk -s -n -r -o NAME,TYPE "/dev/$member_name") ||
+    exit 1
+  disk_names=$(printf '%s\n' "$disk_names" |
+    awk '$2 == "disk" {print $1}')
+  [ -n "$disk_names" ] || exit 1
+  for disk_name in $disk_names; do
+    disk="/dev/$disk_name"
+    [ -b "$disk" ] || exit 1
+    case "$seen_disks" in *" $disk "*) continue ;; esac
+    seen_disks="$seen_disks$disk "
+    found_disk=1
+
+    report=
+    if report=$(smartctl -n standby -j -A "$disk" 2>/dev/null); then
+      :
+    fi
+    if printf '%s\n' "$report" | grep -qi 'STANDBY mode'; then
+      printf 'asleep %s -\n' "$disk"
+      continue
+    fi
+    if [ -z "$report" ]; then
+      printf 'unknown %s -\n' "$disk"
+      continue
+    fi
+    temperature=$(printf '%s\n' "$report" |
+      jq -r '.temperature.current // .nvme_smart_health_information_log.temperature // empty' \
+        2>/dev/null) || temperature=
+    if ! is_uint "$temperature"; then
+      temperature=$(hdparm -H "$disk" 2>/dev/null |
+        sed -nE 's/[^0-9]*([0-9]+).*/\1/p' | sort -nr | head -n 1) ||
+        temperature=
+    fi
+    if is_uint "$temperature"; then
+      printf 'awake %s %s\n' "$disk" "$temperature"
+    else
+      printf 'awake %s -\n' "$disk"
+    fi
+  done
+done
+
+[ "$found_disk" -eq 1 ]
+EOF
+
+makefile root:root 0750 "$tmp"/usr/local/sbin/nas-alert-shutdown <<'EOF'
+#!/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+set -eu
+
+[ "$#" -eq 4 ] || {
+  echo "usage: nas-alert-shutdown tag subject immediate|recovery-grace message" >&2
+  exit 2
+}
+
+tag=$1
+subject=$2
+mode=$3
+message=$4
+
+case "$mode" in
+  immediate) delay=0 ;;
+  recovery-grace)
+    uptime_seconds=$(awk 'NR == 1 {print int($1)}' /proc/uptime 2>/dev/null) ||
+      uptime_seconds=
+    case "$uptime_seconds" in
+      ''|*[!0-9]*)
+        logger -t "$tag" "Cannot read uptime; using 300-second shutdown grace"
+        delay=300
+        ;;
+      *)
+        if [ "$uptime_seconds" -lt 300 ]; then
+          logger -t "$tag" "Early-boot failure; applying 300-second shutdown grace"
+          delay=300
+        else
+          delay=5
+        fi
+        ;;
+    esac
+    message="$message (shutdown in ${delay}s)"
+    ;;
+  *)
+    echo "nas-alert-shutdown: invalid delay mode: $mode" >&2
+    exit 2
+    ;;
+esac
+
+logger -t "$tag" "$message"
+if ! printf 'To: root\nSubject: %s\n\n%s\n' "$subject" "$message" |
+    msmtp -t; then
+  logger -t "$tag" "Alert email could not be sent"
+fi
+sync
+[ "$delay" -eq 0 ] || sleep "$delay"
+poweroff || {
+  logger -t "$tag" "Could not power off after alert"
+  exit 1
+}
+while :; do
+  sleep 60
+done
+EOF
+
+makefile root:root 0750 "$tmp"/usr/local/sbin/nas-login-status <<'EOF'
+#!/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+set -eu
+
+is_uint() {
+  case "$1" in ''|*[!0-9]*) return 1 ;; esac
+  return 0
+}
+
+HWMON_DEVICE=
+CPU_TEMP_INPUT=
+[ ! -r /etc/conf.d/nas-fan-control ] ||
+  . /etc/conf.d/nas-fan-control
+
+cpu_temp=
+cpu_input_path=
+if [ -n "${CPU_TEMP_INPUT:-}" ]; then
+  if [ -n "${HWMON_DEVICE:-}" ] &&
+     [ -r "$HWMON_DEVICE/$CPU_TEMP_INPUT" ]; then
+    cpu_input_path=$HWMON_DEVICE/$CPU_TEMP_INPUT
+  else
+    for hwmon in /sys/class/hwmon/hwmon*; do
+      [ -r "$hwmon/$CPU_TEMP_INPUT" ] || continue
+      cpu_input_path=$hwmon/$CPU_TEMP_INPUT
+      break
+    done
+  fi
+fi
+if [ -n "$cpu_input_path" ]; then
+  raw=$(cat "$cpu_input_path") || raw=
+  if is_uint "$raw"; then
+    [ "$raw" -le 1000 ] || raw=$((raw / 1000))
+    cpu_temp=$raw
+  fi
+fi
+
+for input in /sys/class/hwmon/hwmon*/temp*_input; do
+  [ -z "$cpu_temp" ] || break
+  [ -r "$input" ] || continue
+  label_file=${input%_input}_label
+  [ -r "$label_file" ] || continue
+  label=$(cat "$label_file" | tr '[:upper:]' '[:lower:]') || continue
+  case "$label" in *cpu*|*core*|*package*|*tctl*|*tdie*) ;;
+    *) continue ;;
+  esac
+  raw=$(cat "$input") || continue
+  is_uint "$raw" || continue
+  [ "$raw" -le 1000 ] || raw=$((raw / 1000))
+  if [ -z "$cpu_temp" ] || [ "$raw" -gt "$cpu_temp" ]; then
+    cpu_temp=$raw
+  fi
+done
+
+if [ -z "$cpu_temp" ]; then
+  for hwmon in /sys/class/hwmon/hwmon*; do
+    [ -r "$hwmon/name" ] || continue
+    case "$(cat "$hwmon/name")" in
+      nct6106|nct6116|nct67[0-9]*) ;;
+      *) continue ;;
+    esac
+    input=$hwmon/temp7_input
+    [ -r "$input" ] || continue
+    raw=$(cat "$input") || continue
+    is_uint "$raw" || continue
+    [ "$raw" -le 1000 ] || raw=$((raw / 1000))
+    cpu_temp=$raw
+    break
+  done
+fi
+
+awake=0
+asleep=0
+unknown=0
+temp_sum=0
+temp_count=0
+if disk_rows=$(/usr/local/sbin/nas-disk-status 2>/dev/null); then
+  while IFS=' ' read -r state disk temperature; do
+    case "$state" in
+      asleep) asleep=$((asleep + 1)) ;;
+      unknown) unknown=$((unknown + 1)) ;;
+      awake)
+        awake=$((awake + 1))
+        if is_uint "$temperature"; then
+          temp_sum=$((temp_sum + temperature))
+          temp_count=$((temp_count + 1))
+        fi
+        ;;
+    esac
+  done <<DISK_ROWS
+$disk_rows
+DISK_ROWS
+else
+  disk_scan_ok=0
+fi
+
+if [ -n "$cpu_temp" ]; then
+  printf 'CPU temperature: %s C\n' "$cpu_temp"
+else
+  printf 'CPU temperature: unavailable\n'
+fi
+if [ "${disk_scan_ok:-1}" -eq 1 ]; then
+  printf 'Drives: %s awake, %s asleep, %s unknown\n' "$awake" "$asleep" "$unknown"
+else
+  printf 'Drive status: unavailable\n'
+fi
+if [ "$temp_count" -gt 0 ]; then
+  printf 'Average awake-drive temperature: %s C (%s readings)\n' \
+    "$((temp_sum / temp_count))" "$temp_count"
+else
+  printf 'Average awake-drive temperature: unavailable\n'
+fi
+EOF
+
+makefile root:root 0644 "$tmp"/etc/profile.d/nas-status.sh <<'EOF'
+if [ -n "${SSH_CONNECTION:-}" ] && [ -n "${PS1:-}" ] && [ "$(id -u)" -eq 0 ]; then
+  /usr/local/sbin/nas-login-status
+fi
+EOF
+
+makefile root:root 0644 "$tmp"/etc/docker/daemon.json <<'EOF'
+{
+  "data-root": "/apps/docker"
+}
+EOF
+
 makefile root:root 0644 "$tmp"/etc/conf.d/nas-fan-control <<'EOF'
 SENSOR_DRIVER=auto
 HWMON_DEVICE=
@@ -103,6 +381,7 @@ CPU_MIN_TEMP_C=40
 CPU_MAX_TEMP_C=75
 DISK_MIN_TEMP_C=35
 DISK_MAX_TEMP_C=60
+SENSOR_MAX_TEMP_C=90
 PWM_MIN=75
 PWM_MAX=255
 FAN_INTERVAL_SECONDS=10
@@ -110,6 +389,8 @@ EOF
 
 makefile root:root 0750 "$tmp"/usr/local/sbin/nas-fan-control <<'EOF'
 #!/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
 set -eu
 
 CONFIG=/etc/conf.d/nas-fan-control
@@ -131,7 +412,8 @@ is_uint() {
 }
 
 for value in "$CPU_MIN_TEMP_C" "$CPU_MAX_TEMP_C" "$DISK_MIN_TEMP_C" \
-  "$DISK_MAX_TEMP_C" "$PWM_MIN" "$PWM_MAX" "$FAN_INTERVAL_SECONDS"; do
+  "$DISK_MAX_TEMP_C" "$SENSOR_MAX_TEMP_C" "$PWM_MIN" "$PWM_MAX" \
+  "$FAN_INTERVAL_SECONDS"; do
   is_uint "$value" || fail "Invalid numeric fan-control setting: $value"
 done
 [ "$CPU_MAX_TEMP_C" -gt "$CPU_MIN_TEMP_C" ] ||
@@ -161,13 +443,16 @@ else
   for candidate in /sys/class/hwmon/hwmon*; do
     [ -r "$candidate/name" ] || continue
     chip_name=$(cat "$candidate/name") || continue
-    if [ "$chip_name" = nct6775 ] &&
-       [ -r "$candidate/$FAN_PWM" ] &&
-       [ -r "$candidate/${FAN_PWM}_enable" ] &&
-       [ -r "$candidate/$FAN_RPM_INPUT" ]; then
-      AUTO_DRIVER=nct6775
-      break
-    fi
+    case "$chip_name" in
+      nct6106|nct6116|nct67[0-9]*)
+        if [ -r "$candidate/$FAN_PWM" ] &&
+           [ -r "$candidate/${FAN_PWM}_enable" ] &&
+           [ -r "$candidate/$FAN_RPM_INPUT" ]; then
+          AUTO_DRIVER=nct6775
+          break
+        fi
+        ;;
+    esac
   done
   if [ "$AUTO_DRIVER" = auto ]; then
     modprobe it87 2>/dev/null || :
@@ -186,9 +471,9 @@ else
   for candidate in /sys/class/hwmon/hwmon*; do
     [ -r "$candidate/name" ] || continue
     chip_name=$(cat "$candidate/name") || fail "Could not read hwmon chip name"
-    case "$chip_name" in nct6775|it87*) ;; *) continue ;; esac
+    case "$chip_name" in nct6106|nct6116|nct67[0-9]*|it87*) ;; *) continue ;; esac
     case "$AUTO_DRIVER:$chip_name" in
-      nct6775:nct6775|it87:it87*) ;;
+      nct6775:nct6106|nct6775:nct6116|nct6775:nct67[0-9]*|it87:it87*) ;;
       *) continue ;;
     esac
     [ -r "$candidate/$FAN_PWM" ] && [ -r "$candidate/${FAN_PWM}_enable" ] &&
@@ -202,13 +487,13 @@ fi
 CHIP_NAME=$(cat "$HWMON/name") || fail "Could not read the selected hwmon chip name"
 if [ "$SENSOR_DRIVER" = auto ] && [ -n "$HWMON_DEVICE" ]; then
   case "$CHIP_NAME" in
-    nct6775) AUTO_DRIVER=nct6775 ;;
+    nct6106|nct6116|nct67[0-9]*) AUTO_DRIVER=nct6775 ;;
     it87*) AUTO_DRIVER=it87 ;;
     *) fail "HWMON_DEVICE is not an nct6775 or it87 sensor" ;;
   esac
 fi
 case "$AUTO_DRIVER:$CHIP_NAME" in
-  nct6775:nct6775|it87:it87*) ;;
+  nct6775:nct6106|nct6775:nct6116|nct6775:nct67[0-9]*|it87:it87*) ;;
   *) fail "Selected hwmon device does not match SENSOR_DRIVER" ;;
 esac
 [ -r "$HWMON/$FAN_PWM" ] && [ -r "$HWMON/${FAN_PWM}_enable" ] &&
@@ -225,7 +510,7 @@ if [ -n "$CPU_TEMP_INPUT" ]; then
   [ -r "$HWMON/$CPU_TEMP_INPUT" ] ||
     fail "Configured CPU_TEMP_INPUT is unavailable"
   CPU_TEMP_PATH=$HWMON/$CPU_TEMP_INPUT
-elif [ "$CHIP_NAME" = nct6775 ] && [ -r "$HWMON/temp7_input" ]; then
+elif [ "$AUTO_DRIVER" = nct6775 ] && [ -r "$HWMON/temp7_input" ]; then
   CPU_TEMP_PATH=$HWMON/temp7_input
 else
   CPU_TEMP_PATH=
@@ -258,37 +543,43 @@ read_temperatures() {
 
   DISK_TEMP_C=
   DISK_TEMP_SOURCE=
+  disk_rows=$(/usr/local/sbin/nas-disk-status) || return 1
   found_disk=0
-  seen_disks=' '
-  for member in /sys/block/md*/slaves/*; do
-    [ -e "$member" ] || continue
-    member_name=${member##*/}
-    disk_names=$(lsblk -s -n -r -o NAME,TYPE "/dev/$member_name" |
-      awk '$2 == "disk" {print $1}') || return 1
-    [ -n "$disk_names" ] || return 1
-    for disk_name in $disk_names; do
-      disk="/dev/$disk_name"
-      [ -b "$disk" ] || return 1
-      case "$seen_disks" in *" $disk "*) continue ;; esac
-      seen_disks="$seen_disks$disk "
-      found_disk=1
-      disk_temp=$(smartctl -j -A "$disk" 2>/dev/null |
-        jq -r '.temperature.current // .nvme_smart_health_information_log.temperature // empty' \
-          2>/dev/null) || disk_temp=
-      if ! is_uint "$disk_temp"; then
-        disk_temp=$(/sbin/hdparm -H "$disk" 2>/dev/null |
-          sed -nE 's/[^0-9]*([0-9]+).*/\1/p' | sort -nr | head -n 1)
-      fi
-      is_uint "$disk_temp" || return 1
-      if [ -z "$DISK_TEMP_C" ] || [ "$disk_temp" -gt "$DISK_TEMP_C" ]; then
-        DISK_TEMP_C=$disk_temp
-        DISK_TEMP_SOURCE=$disk
-      fi
-    done
-  done
-  [ "$found_disk" -eq 1 ] && [ -n "$DISK_TEMP_C" ] || return 1
+  while IFS=' ' read -r state disk disk_temp; do
+    found_disk=1
+    [ "$state" = awake ] || continue
+    is_uint "$disk_temp" || continue
+    if [ -z "$DISK_TEMP_C" ] || [ "$disk_temp" -gt "$DISK_TEMP_C" ]; then
+      DISK_TEMP_C=$disk_temp
+      DISK_TEMP_SOURCE=$disk
+    fi
+  done <<DISK_ROWS
+$disk_rows
+DISK_ROWS
+  [ "$found_disk" -eq 1 ] || return 1
+  [ -n "$DISK_TEMP_C" ] || DISK_TEMP_SOURCE=CPU-only
   FAN_RPM=$(cat "$FAN_RPM_PATH") || return 1
   is_uint "$FAN_RPM" || return 1
+}
+
+thermal_shutdown() {
+  reason=$1
+  thermal_disk=${2:-}
+  printf '%s\n' "$PWM_MAX" > "$PWM_PATH" ||
+    fail "Could not set full fan speed before thermal shutdown"
+
+  if [ -n "$thermal_disk" ]; then
+    disk_identity=$(/usr/local/sbin/nas-disk-identities "$thermal_disk" 2>/dev/null) ||
+      disk_identity="  $thermal_disk (serial unavailable)"
+  else
+    disk_identity="  No specific disk; temperature source is CPU/hwmon"
+  fi
+  message="Over-temperature detected: $reason
+Disk identity:
+$disk_identity
+Shutting down immediately to cool."
+  /usr/local/sbin/nas-alert-shutdown \
+    nas-fan-control "ReadyNAS thermal shutdown" immediate "$message"
 }
 
 if [ "${1:-}" = --check ]; then
@@ -309,23 +600,50 @@ printf '1\n' > "$PWM_ENABLE_PATH" ||
 printf '%s\n' "$PWM_MAX" > "$PWM_PATH" ||
   fail "Could not set the initial full-fan failsafe"
 
+LAST_LOGGED_PWM=
 while :; do
   read_temperatures ||
     fail "Sensor read failed; leaving fan at maximum PWM"
 
+  if [ -n "$DISK_TEMP_C" ] && [ "$DISK_TEMP_C" -ge "$DISK_MAX_TEMP_C" ]; then
+    thermal_shutdown \
+      "$DISK_TEMP_SOURCE temperature is ${DISK_TEMP_C}C (limit ${DISK_MAX_TEMP_C}C)" \
+      "$DISK_TEMP_SOURCE"
+  fi
+  for input in /sys/class/hwmon/hwmon*/temp*_input; do
+    [ -r "$input" ] || continue
+    raw=$(cat "$input") || continue
+    case "$raw" in ''|*[!0-9]*) continue ;; esac
+    temperature=$((raw / 1000))
+    if [ "$temperature" -ge "$SENSOR_MAX_TEMP_C" ] &&
+       [ "$temperature" -ne 127 ]; then
+      thermal_shutdown \
+        "$input reports ${temperature}C (limit ${SENSOR_MAX_TEMP_C}C)"
+    fi
+  done
+
   cpu_percent=$(((CPU_TEMP_C - CPU_MIN_TEMP_C) * 100 /
     (CPU_MAX_TEMP_C - CPU_MIN_TEMP_C)))
-  disk_percent=$(((DISK_TEMP_C - DISK_MIN_TEMP_C) * 100 /
-    (DISK_MAX_TEMP_C - DISK_MIN_TEMP_C)))
   speed_percent=$cpu_percent
-  [ "$disk_percent" -ge "$speed_percent" ] || speed_percent=$disk_percent
+  if [ -n "$DISK_TEMP_C" ]; then
+    disk_percent=$(((DISK_TEMP_C - DISK_MIN_TEMP_C) * 100 /
+      (DISK_MAX_TEMP_C - DISK_MIN_TEMP_C)))
+    [ "$disk_percent" -ge "$speed_percent" ] || speed_percent=$disk_percent
+  fi
   [ "$speed_percent" -ge 0 ] || speed_percent=0
   [ "$speed_percent" -le 100 ] || speed_percent=100
   pwm=$((PWM_MIN + (PWM_MAX - PWM_MIN) * speed_percent / 100))
   printf '%s\n' "$pwm" > "$PWM_PATH" ||
     fail "Could not set PWM; leaving fan at maximum"
-  logger -t nas-fan-control \
-    "chip=$CHIP_NAME cpu=${CPU_TEMP_C}C disk=${DISK_TEMP_C}C drive=$DISK_TEMP_SOURCE rpm=$FAN_RPM pwm=$pwm"
+  disk_temp_log=unavailable
+  if [ -n "$DISK_TEMP_C" ]; then
+    disk_temp_log="${DISK_TEMP_C}C"
+  fi
+  if [ "$pwm" != "$LAST_LOGGED_PWM" ]; then
+    logger -t nas-fan-control \
+      "chip=$CHIP_NAME cpu=${CPU_TEMP_C}C disk=$disk_temp_log drive=$DISK_TEMP_SOURCE rpm=$FAN_RPM pwm=$pwm"
+    LAST_LOGGED_PWM=$pwm
+  fi
   sleep "$FAN_INTERVAL_SECONDS"
 done
 EOF
@@ -359,9 +677,13 @@ tls_trust_file /etc/ssl/cert.pem
 account default
 host smtp.example.net
 port 587
+timeout 30
 from nas@example.net
 user REPLACE_WITH_RELAY_USERNAME
 passwordeval "cat /etc/msmtp/relay-password"
+EOF
+
+makefile root:root 0600 "$tmp"/etc/msmtp/relay-password <<'EOF'
 EOF
 
 # !!! HINT !!!
@@ -370,158 +692,157 @@ makefile root:root 0644 "$tmp"/etc/aliases <<'EOF'
 root: REPLACE_WITH_EXTERNAL_ALERT_ADDRESS
 EOF
 
-makefile root:root 0644 "$tmp"/etc/conf.d/nas-health-watch <<'EOF'
-DISK_MAX_TEMP_C=60
-SENSOR_MAX_TEMP_C=90
+makefile root:root 0644 "$tmp"/etc/iptables/rules-save <<'EOF'
+*filter
+:INPUT DROP [0:0]
+:FORWARD DROP [0:0]
+:OUTPUT ACCEPT [0:0]
+-A INPUT -i lo -j ACCEPT
+-A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+-A INPUT -p tcp --dport 22 -m conntrack --ctstate NEW -j ACCEPT
+-A INPUT -p icmp -j ACCEPT
+# ReadyNAS service ports begin
+# ReadyNAS service ports end
+COMMIT
 EOF
 
-makefile root:root 0750 "$tmp"/etc/local.d/nas-health-watch <<'EOF'
-#!/bin/sh
-set -eu
-
-[ -r /etc/conf.d/nas-health-watch ] && . /etc/conf.d/nas-health-watch
-DISK_MAX_TEMP_C=${DISK_MAX_TEMP_C:-60}
-SENSOR_MAX_TEMP_C=${SENSOR_MAX_TEMP_C:-90}
-LOCK=/run/nas-health-watch.lock
-
-mkdir "$LOCK" 2>/dev/null || exit 0
-
-shutdown_started=0
-
-on_exit() {
-  rc=$?
-  rmdir "$LOCK" 2>/dev/null || :
-
-  if [ "$rc" -ne 0 ] && [ "$shutdown_started" -eq 0 ]; then
-    shutdown_with_alert "Health-watch script exited unexpectedly (status $rc)"
-  fi
-
-  return "$rc"
-}
-
-trap on_exit EXIT
-
-shutdown_delay_seconds() {
-  uptime_seconds=$(awk 'NR == 1 {print int($1)}' /proc/uptime 2>/dev/null) ||
-    uptime_seconds=
-  case "$uptime_seconds" in
-    ''|*[!0-9]*)
-      logger -t nas-health-watch "Cannot read uptime; using 300-second shutdown grace"
-      printf '300\n'
-      ;;
-    *)
-      if [ "$uptime_seconds" -lt 300 ]; then
-        logger -t nas-health-watch "Early-boot failure; applying 300-second shutdown grace"
-        printf '300\n'
-      else
-        printf '5\n'
-      fi
-      ;;
-  esac
-}
-
-shutdown_with_alert() {
-  shutdown_started=1
-
-  delay=$(shutdown_delay_seconds)
-  message="$1 (shutdown in ${delay}s)"
-  logger -t nas-health-watch "$message"
-  if ! printf 'To: root\nSubject: ReadyNAS shutdown alert\n\n%s\n' "$message" \
-      | /usr/sbin/sendmail -t; then
-    logger -t nas-health-watch "Alert email could not be sent"
-  fi
-  sync
-  sleep "$delay"
-  /sbin/shutdown -h now
-}
-
-found_array=0
-for array_path in /sys/block/md*; do
-  status="$array_path/md/degraded"
-  [ -r "$status" ] || continue
-  found_array=1
-  array=${array_path##*/}
-  degraded=$(cat "$status")
-  case "$degraded" in
-    ''|*[!0-9]*) shutdown_with_alert "Cannot read RAID health for /dev/$array" ;;
-    0) ;;
-    *) shutdown_with_alert "/dev/$array is degraded ($degraded missing member(s))" ;;
-  esac
-done
-[ "$found_array" -eq 1 ] ||
-  shutdown_with_alert "No md RAID arrays are available"
-mountpoint -q /data ||
-  shutdown_with_alert "Required data mount /data is unavailable"
-
-for disk in $(/usr/sbin/smartctl --scan 2>/dev/null | awk '{print $1}'); do
-  report=$(/usr/sbin/smartctl -j -H -A "$disk" 2>/dev/null || :)
-  health=$(printf '%s\n' "$report" | /usr/bin/jq -r '.smart_status.passed // empty' 2>/dev/null) || health=
-  if [ "$health" = false ]; then
-    shutdown_with_alert "$disk reports failed SMART health"
-  fi
-  temperature=$(printf '%s\n' "$report" | /usr/bin/jq -r '.temperature.current // empty' 2>/dev/null) || continue
-  case "$temperature" in ''|*[!0-9]*) continue ;; esac
-  if [ "$temperature" -ge "$DISK_MAX_TEMP_C" ]; then
-    shutdown_with_alert "$disk temperature is ${temperature}C (limit ${DISK_MAX_TEMP_C}C)"
-  fi
-done
-
-for input in /sys/class/hwmon/hwmon*/temp*_input; do
-  [ -r "$input" ] || continue
-  raw=$(cat "$input")
-  case "$raw" in ''|*[!0-9]*) continue ;; esac
-  temperature=$((raw / 1000))
-  if [ "$temperature" -ge "$SENSOR_MAX_TEMP_C" ] &&
-     [ "$temperature" -ne 127 ]; then
-    shutdown_with_alert "$input reports ${temperature}C (limit ${SENSOR_MAX_TEMP_C}C)"
-  fi
-done
+makefile root:root 0644 "$tmp"/etc/iptables/rules6-save <<'EOF'
+*filter
+:INPUT DROP [0:0]
+:FORWARD DROP [0:0]
+:OUTPUT ACCEPT [0:0]
+-A INPUT -i lo -j ACCEPT
+-A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+-A INPUT -p tcp --dport 22 -m conntrack --ctstate NEW -j ACCEPT
+-A INPUT -p ipv6-icmp -j ACCEPT
+# ReadyNAS service ports begin
+# ReadyNAS service ports end
+COMMIT
 EOF
 
-makefile root:root 0750 "$tmp"/etc/local.d/mdadm-alert <<'EOF'
+makefile root:root 0644 "$tmp"/etc/mdadm.conf <<'EOF'
+PROGRAM /usr/local/sbin/mdadm-alert
+EOF
+
+makefile root:root 0644 "$tmp"/etc/smartd.conf <<'EOF'
+DEVICESCAN -H -m <nomailer> -M exec /usr/local/sbin/nas-smartd-alert
+EOF
+
+makefile root:root 0750 "$tmp"/usr/local/sbin/nas-hdd-sleep <<'EOF'
 #!/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
 set -eu
 
-shutdown_delay_seconds() {
-  uptime_seconds=$(awk 'NR == 1 {print int($1)}' /proc/uptime 2>/dev/null) ||
-    uptime_seconds=
-  case "$uptime_seconds" in
-    ''|*[!0-9]*)
-      logger -t mdadm-alert "Cannot read uptime; using 300-second shutdown grace"
-      printf '300\n'
-      ;;
-    *)
-      if [ "$uptime_seconds" -lt 300 ]; then
-        logger -t mdadm-alert "Early-boot failure; applying 300-second shutdown grace"
-        printf '300\n'
-      else
-        printf '5\n'
-      fi
-      ;;
-  esac
+fail() {
+  logger -t nas-hdd-sleep "$*"
+  exit 1
 }
+
+mountpoint -q /data || fail "/data is not mounted"
+data_source=$(findmnt -nro SOURCE --target /data) ||
+  fail "Could not identify the /data block device"
+case "$data_source" in *'['*) data_source=${data_source%%\[*} ;; esac
+case "$data_source" in
+  /dev/*) ;;
+  *) fail "Unexpected /data device source: $data_source" ;;
+esac
+
+disk_rows=$(lsblk -s -n -r -o NAME,TYPE,ROTA,TRAN "$data_source") ||
+  fail "Could not list disks backing $data_source"
+disk_names=$(printf '%s\n' "$disk_rows" |
+  awk '$2 == "disk" && $3 == "1" && $4 != "usb" {print $1}')
+if [ -z "$disk_names" ]; then
+  logger -t nas-hdd-sleep "No rotational non-USB disks found backing /data"
+  exit 0
+fi
+
+failed=0
+for disk_name in $disk_names; do
+  case "$disk_name" in ''|*[!A-Za-z0-9_-]*)
+    logger -t nas-hdd-sleep "Ignoring unexpected block-device name: $disk_name"
+    failed=1
+    continue
+    ;;
+  esac
+  disk="/dev/$disk_name"
+  if ! hdparm -S 60 "$disk"; then
+    logger -t nas-hdd-sleep "Could not set standby timeout on $disk"
+    failed=1
+  fi
+done
+[ "$failed" -eq 0 ] || exit 1
+EOF
+
+makefile root:root 0755 "$tmp"/etc/init.d/nas-hdd-sleep <<'EOF'
+#!/sbin/openrc-run
+
+description="Set standby timers on ReadyNAS data disks"
+
+depend() {
+  need mdadm-raid localmount
+}
+
+start() {
+  ebegin "Setting standby timers on data disks"
+  /usr/local/sbin/nas-hdd-sleep
+  eend $?
+}
+EOF
+
+makefile root:root 0750 "$tmp"/usr/local/sbin/nas-smartd-alert <<'EOF'
+#!/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+set -eu
+
+device=${SMARTD_DEVICE:-${SMARTD_DEVICESTRING:-unknown}}
+message=${SMARTD_MESSAGE:-SMART health check reported a problem}
+disk_identity=$(/usr/local/sbin/nas-disk-identities "$device" 2>/dev/null) ||
+  disk_identity="  $device (serial unavailable)"
+
+/usr/local/sbin/nas-alert-shutdown \
+  smartd-alert "ReadyNAS SMART health failure" recovery-grace \
+  "$message
+Device: $device
+Disk identity:
+$disk_identity"
+EOF
+
+makefile root:root 0750 "$tmp"/usr/local/sbin/mdadm-alert <<'EOF'
+#!/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+set -eu
 
 event=${1:-unknown}
 array=${2:-unknown}
 component=${3:-}
 case "$event" in
   Fail|FailSpare|DegradedArray|DeviceDisappeared)
-    delay=$(shutdown_delay_seconds)
-    message="mdadm event $event on $array ${component:-} (shutdown in ${delay}s)"
-    logger -t mdadm-alert "$message"
-    if ! printf 'To: root\nSubject: ReadyNAS RAID failure\n\n%s\n' "$message" \
-        | /usr/sbin/sendmail -t; then
-      logger -t mdadm-alert "Alert email could not be sent"
+    if [ -n "$component" ]; then
+      disk_identities=$(/usr/local/sbin/nas-disk-identities "$component" 2>/dev/null) ||
+        disk_identities=
+    else
+      disk_identities=
     fi
-    sync
-    sleep "$delay"
-    /sbin/shutdown -h now
+    if [ -z "$disk_identities" ]; then
+      disk_identities=$(/usr/local/sbin/nas-disk-identities "$array" 2>/dev/null) ||
+        disk_identities="  Disk serials unavailable"
+    fi
+    message="mdadm event $event on $array ${component:-}.
+Disk identity:
+$disk_identities"
+    /usr/local/sbin/nas-alert-shutdown \
+      mdadm-alert "ReadyNAS RAID failure" recovery-grace "$message"
     ;;
 esac
 EOF
 
 makefile root:root 0750 "$tmp"/usr/local/sbin/btrfs-snapshot <<'EOF'
 #!/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
 set -eu
 
 fail() {
@@ -601,6 +922,8 @@ EOF
 
 makefile root:root 0750 "$tmp"/usr/local/sbin/rnx-usb-hotplug <<'EOF'
 #!/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
 set -eu
 
 action=${1:-}
@@ -685,22 +1008,21 @@ fi || {
 log "Mounted $device at $mount_dir"
 EOF
 
-makefile root:root 0600 "$tmp"/etc/crontabs/root <<'EOF'
-* * * * * /etc/local.d/nas-health-watch
-EOF
-
 # common services mainly post seed or seed crash out
 rc_add swap boot
 rc_add mdadm-raid boot
 rc_add acpid default
 rc_add crond default
+rc_add iptables boot
+rc_add ip6tables boot
 # rc_add samba default
 # rc_add docker default
 # rc_add cups default
 # rc_add sane default
-# rc_add nftables default
 rc_add nas-fan-control default
+rc_add nas-hdd-sleep default
 rc_add mdadm default
+rc_add smartd default
 rc_add sshd default
 
 # !!! HINT !!!
