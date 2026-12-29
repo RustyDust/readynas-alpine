@@ -235,6 +235,10 @@ if ! printf 'To: root\nSubject: %s\n\n%s\n' "$subject" "$message" |
 fi
 sync
 [ "$delay" -eq 0 ] || sleep "$delay"
+if [ "$tag" = mdadm-alert ] && grep -Eq 'recovery|resync|reshape' /proc/mdstat; then
+  logger -t "$tag" "RAID recovery is active; skipping scheduled poweroff"
+  exit 0
+fi
 poweroff || {
   logger -t "$tag" "Could not power off after alert"
   exit 1
