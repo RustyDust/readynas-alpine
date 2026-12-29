@@ -834,9 +834,26 @@ case "$event" in
       disk_identities=$(/usr/local/sbin/nas-disk-identities "$array" 2>/dev/null) ||
         disk_identities="  Disk serials unavailable"
     fi
-    message="mdadm event $event on $array ${component:-}.
+	array_detail=$(/sbin/mdadm --detail "$array" 2>&1)
+    mdstat=$(cat /proc/mdstat 2>&1)
+    assemble_log=$(cat /var/log/mdadm-assemble.log 2>&1)
+
+    message="mdadm event: $event
+Array: $array
+Component: ${component:-n/a}
+
 Disk identity:
-$disk_identities"
+${disk_identities:-n/a}
+
+Array detail:
+${array_detail:-n/a}
+
+Current /proc/mdstat:
+${mdstat:-n/a}
+
+Recent mdadm assembly log:
+${assemble_log:-n/a}"
+
     /usr/local/sbin/nas-alert-shutdown \
       mdadm-alert "ReadyNAS RAID failure" recovery-grace "$message"
     ;;
