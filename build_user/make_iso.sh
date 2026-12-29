@@ -98,11 +98,11 @@ export PROFILENAME="rnos6"
 
 # apks to bake into the ISO
 APKS="avahi btrfs-progs ca-certificates cloud-utils-growpart coreutils cups cups-filters curl cronie cronie-openrc"
-APKS="${APKS} dhcpcd docker docker-openrc dosfstools e2fsprogs epson-inkjet-printer-escpr exfatprogs gawk hdparm iptables jq"
+APKS="${APKS} dhcpcd docker docker-openrc dosfstools e2fsprogs epson-inkjet-printer-escpr exfatprogs gawk hdparm iptables iptables-openrc jq"
 APKS="${APKS} lm-sensors lvm2"
-APKS="${APKS} lm-sensors-fancontrol mc mdadm mdadm-openrc msmtp nano nftables net-snmp nfs-utils ntfs-3g"
-APKS="${APKS} nftables-openrc nvme-cli openssh parted proftpd quota-tools rsync samba sane sane-backends shadow"
-APKS="${APKS} smartmontools util-linux vim"
+APKS="${APKS} lm-sensors-fancontrol mc mdadm mdadm-openrc msmtp nano net-snmp nfs-utils ntfs-3g"
+APKS="${APKS} nvme-cli openssh parted proftpd quota-tools rsync samba sane sane-backends shadow"
+APKS="${APKS} smartmontools smartmontools-openrc util-linux vim"
 
 # actual generation of the script from template
 sed -e "s/%PROFILENAME%/${PROFILENAME}/g;s/%APKS%/${APKS}/g" \
