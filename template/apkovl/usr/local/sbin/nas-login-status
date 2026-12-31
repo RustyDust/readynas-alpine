@@ -1,0 +1,183 @@
+#!/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+set -eu
+
+is_uint() {
+  case "$1" in ''|*[!0-9]*) return 1 ;; esac
+  return 0
+}
+
+HWMON_DEVICE=
+SENSOR_DRIVER=auto
+FAN_PWM=pwm1
+FAN_RPM_INPUT=fan1_input
+CPU_TEMP_INPUT=
+[ ! -r /etc/conf.d/nas-fan-control ] ||
+  . /etc/conf.d/nas-fan-control
+
+cpu_temp=
+cpu_input_path=
+if [ -n "${CPU_TEMP_INPUT:-}" ]; then
+  if [ -n "${HWMON_DEVICE:-}" ] &&
+     [ -r "$HWMON_DEVICE/$CPU_TEMP_INPUT" ]; then
+    cpu_input_path=$HWMON_DEVICE/$CPU_TEMP_INPUT
+  else
+    for hwmon in /sys/class/hwmon/hwmon*; do
+      [ -r "$hwmon/$CPU_TEMP_INPUT" ] || continue
+      cpu_input_path=$hwmon/$CPU_TEMP_INPUT
+      break
+    done
+  fi
+fi
+if [ -n "$cpu_input_path" ]; then
+  raw=$(cat "$cpu_input_path") || raw=
+  if is_uint "$raw"; then
+    [ "$raw" -le 1000 ] || raw=$((raw / 1000))
+    cpu_temp=$raw
+  fi
+fi
+
+for input in /sys/class/hwmon/hwmon*/temp*_input; do
+  [ -z "$cpu_temp" ] || break
+  [ -r "$input" ] || continue
+  label_file=${input%_input}_label
+  [ -r "$label_file" ] || continue
+  label=$(cat "$label_file" | tr '[:upper:]' '[:lower:]') || continue
+  case "$label" in *cpu*|*core*|*package*|*tctl*|*tdie*) ;;
+    *) continue ;;
+  esac
+  raw=$(cat "$input") || continue
+  is_uint "$raw" || continue
+  [ "$raw" -le 1000 ] || raw=$((raw / 1000))
+  if [ -z "$cpu_temp" ] || [ "$raw" -gt "$cpu_temp" ]; then
+    cpu_temp=$raw
+  fi
+done
+
+if [ -z "$cpu_temp" ]; then
+  for hwmon in /sys/class/hwmon/hwmon*; do
+    [ -r "$hwmon/name" ] || continue
+    case "$(cat "$hwmon/name")" in
+      nct6106|nct6116|nct67[0-9]*) ;;
+      *) continue ;;
+    esac
+    input=$hwmon/temp7_input
+    [ -r "$input" ] || continue
+    raw=$(cat "$input") || continue
+    is_uint "$raw" || continue
+    [ "$raw" -le 1000 ] || raw=$((raw / 1000))
+    cpu_temp=$raw
+    break
+  done
+fi
+
+fan_rpm=
+fan_input_path=
+if [ -n "${FAN_RPM_INPUT:-}" ]; then
+  if [ -n "${HWMON_DEVICE:-}" ]; then
+    if [ -r "$HWMON_DEVICE/$FAN_PWM" ] &&
+       [ -r "$HWMON_DEVICE/${FAN_PWM}_enable" ] &&
+       [ -r "$HWMON_DEVICE/$FAN_RPM_INPUT" ]; then
+      fan_input_path=$HWMON_DEVICE/$FAN_RPM_INPUT
+    fi
+  else
+    nct_sensor_count=0
+    it87_sensor_count=0
+    nct_fan_input_path=
+    it87_fan_input_path=
+    for hwmon in /sys/class/hwmon/hwmon*; do
+      [ -r "$hwmon/name" ] || continue
+      chip_name=$(cat "$hwmon/name") || continue
+      [ -r "$hwmon/$FAN_PWM" ] &&
+        [ -r "$hwmon/${FAN_PWM}_enable" ] &&
+        [ -r "$hwmon/$FAN_RPM_INPUT" ] || continue
+      case "$chip_name" in
+        nct6106|nct6116|nct67[0-9]*)
+          [ "$SENSOR_DRIVER" != it87 ] || continue
+          nct_sensor_count=$((nct_sensor_count + 1))
+          nct_fan_input_path=$hwmon/$FAN_RPM_INPUT
+          ;;
+        it87*)
+          [ "$SENSOR_DRIVER" != nct6775 ] || continue
+          it87_sensor_count=$((it87_sensor_count + 1))
+          it87_fan_input_path=$hwmon/$FAN_RPM_INPUT
+          ;;
+        *) continue ;;
+      esac
+    done
+    case "$SENSOR_DRIVER" in
+      nct6775)
+        if [ "$nct_sensor_count" -eq 1 ]; then
+          fan_input_path=$nct_fan_input_path
+        fi
+        ;;
+      it87)
+        if [ "$it87_sensor_count" -eq 1 ]; then
+          fan_input_path=$it87_fan_input_path
+        fi
+        ;;
+      auto)
+        if [ "$nct_sensor_count" -eq 1 ]; then
+          fan_input_path=$nct_fan_input_path
+        elif [ "$nct_sensor_count" -eq 0 ] &&
+             [ "$it87_sensor_count" -eq 1 ]; then
+          fan_input_path=$it87_fan_input_path
+        fi
+        ;;
+    esac
+  fi
+fi
+if [ -n "$fan_input_path" ]; then
+  raw=$(cat "$fan_input_path") || raw=
+  if is_uint "$raw"; then
+    fan_rpm=$raw
+  fi
+fi
+
+awake=0
+asleep=0
+unknown=0
+temp_sum=0
+temp_count=0
+if disk_rows=$(/usr/local/sbin/nas-disk-status 2>/dev/null); then
+  while IFS=' ' read -r state disk temperature; do
+    case "$state" in
+      asleep) asleep=$((asleep + 1)) ;;
+      unknown) unknown=$((unknown + 1)) ;;
+      awake)
+        awake=$((awake + 1))
+        if is_uint "$temperature"; then
+          temp_sum=$((temp_sum + temperature))
+          temp_count=$((temp_count + 1))
+        fi
+        ;;
+    esac
+  done <<DISK_ROWS
+$disk_rows
+DISK_ROWS
+else
+  disk_scan_ok=0
+fi
+
+if [ -n "$cpu_temp" ]; then
+  printf 'CPU temperature: %s C\n' "$cpu_temp"
+else
+  printf 'CPU temperature: unavailable\n'
+fi
+if [ -n "$fan_rpm" ]; then
+  printf 'Fan speed: %s RPM\n' "$fan_rpm"
+else
+  printf 'Fan speed: unavailable\n'
+fi
+if [ "${disk_scan_ok:-1}" -eq 1 ]; then
+  printf 'Drives: %s awake, %s asleep, %s unknown\n' "$awake" "$asleep" "$unknown"
+else
+  printf 'Drive status: unavailable\n'
+fi
+if [ "$temp_count" -gt 0 ]; then
+  printf 'Average awake-drive temperature: %s C (%s readings)\n' \
+    "$((temp_sum / temp_count))" "$temp_count"
+else
+  printf 'Average awake-drive temperature: unavailable\n'
+fi

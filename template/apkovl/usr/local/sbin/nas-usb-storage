@@ -1,0 +1,230 @@
+#!/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+set -eu
+
+action=${ACTION:-}
+name=${MDEV:-}
+case "$action" in add|change|remove) ;; *) exit 2 ;; esac
+case "$name" in ''|*[!A-Za-z0-9]*) exit 2 ;; esac
+device="/dev/$name"
+mount_dir="/media/usb/$name"
+
+log() {
+  logger -t nas-usb-storage "$*"
+}
+
+if ! /lib/mdev/persistent-storage; then
+  log "Persistent-storage handler failed for ${MDEV:-unknown}"
+  exit 1
+fi
+
+is_usb_device() {
+  case "${DEVPATH:-}" in
+    */usb[0-9]*/*) return 0 ;;
+  esac
+  sysfs_path=$(readlink -f "/sys/class/block/$name/device" 2>/dev/null) || return 1
+  case "$sysfs_path" in
+    */usb[0-9]*/*) return 0 ;;
+  esac
+  return 1
+}
+
+is_md_member() {
+  for holder in /sys/class/block/"$name"/holders/md*; do
+    [ -e "$holder" ] || continue
+    return 0
+  done
+  return 1
+}
+
+unmount_path() {
+  path=$1
+  if [ -L /media/usb ] || [ -L "$mount_dir" ] || [ -L "$path" ]; then
+    log "Refusing to unmount through a symlinked path: $path"
+    return 1
+  fi
+  if mountpoint -q "$path"; then
+    if ! umount "$path"; then
+      log "Could not unmount $path because it is busy"
+      return 1
+    fi
+  fi
+}
+
+remove_mounts() {
+  case "$name" in
+    sr[0-9]*)
+      for filesystem in udf iso9660; do
+        path="$mount_dir/$filesystem"
+        unmount_path "$path" || return 1
+        rmdir "$path" 2>/dev/null || :
+      done
+      ;;
+    *)
+      unmount_path "$mount_dir" || return 1
+      ;;
+  esac
+  rmdir "$mount_dir" 2>/dev/null || :
+}
+
+prepare_mount_dir() {
+  path=$1
+  [ ! -L /media/usb ] || {
+    log "Refusing symlinked mount root /media/usb"
+    return 1
+  }
+  mkdir -p /media/usb || return 1
+  [ ! -L "$path" ] || {
+    log "Refusing symlinked mountpoint $path"
+    return 1
+  }
+  mkdir -p "$path" || return 1
+  if find "$path" -mindepth 1 -print -quit | grep -q .; then
+    log "Refusing to mount over non-empty directory $path"
+    return 1
+  fi
+}
+
+mount_optical_media() {
+  if [ "$action" = change ]; then
+    remove_mounts || return 1
+  else
+    for filesystem in udf iso9660; do
+      mountpoint -q "$mount_dir/$filesystem" && return 0
+    done
+  fi
+
+  cd_info=
+  cd_info_ok=0
+  if cd_info=$(cd-info --cdrom-device="$device" --dvd --no-device-info --no-cddb 2>&1); then
+    cd_info_ok=1
+  fi
+  audio_present=0
+  printf '%s\n' "$cd_info" |
+    grep -Eiq 'CD-DA|CD[[:space:]-]DA|audio[[:space:]]+track' &&
+    audio_present=1
+  media_type=$(blkid -p -s TYPE -o value "$device" 2>/dev/null || :)
+  case "$media_type" in iso9660|udf) ;; *) media_type= ;; esac
+
+  if [ "$cd_info_ok" -eq 0 ] && [ "$audio_present" -eq 0 ] &&
+     [ -z "$media_type" ]; then
+    [ "$action" != change ] || log "No readable optical media in $device"
+    return 0
+  fi
+
+  prepare_mount_dir "$mount_dir" || return 1
+  mounted=0
+  for filesystem in udf iso9660; do
+    path="$mount_dir/$filesystem"
+    [ ! -L "$path" ] || {
+      log "Refusing symlinked mountpoint $path"
+      return 1
+    }
+    mkdir -p "$path" || return 1
+    if find "$path" -mindepth 1 -print -quit | grep -q .; then
+      log "Refusing to mount over non-empty directory $path"
+      return 1
+    fi
+    if mount_output=$(mount -t "$filesystem" -o ro,nosuid,nodev,noexec "$device" "$path" 2>&1); then
+      mounted=1
+      log "Mounted optical $filesystem data from $device at $path"
+    else
+      rmdir "$path" 2>/dev/null || :
+      filesystem_reported=0
+      if [ "$media_type" = "$filesystem" ]; then
+        filesystem_reported=1
+      elif [ "$filesystem" = udf ] &&
+           printf '%s\n' "$cd_info" | grep -Eiq 'UDF'; then
+        filesystem_reported=1
+      elif [ "$filesystem" = iso9660 ] &&
+           printf '%s\n' "$cd_info" | grep -Eiq 'ISO[- ]9660'; then
+        filesystem_reported=1
+      fi
+      [ "$filesystem_reported" -eq 0 ] ||
+        log "Could not mount reported $filesystem filesystem from $device: $mount_output"
+    fi
+  done
+
+  if [ "$audio_present" -eq 1 ]; then
+    if [ "$mounted" -eq 1 ]; then
+      log "Audio tracks detected on $device; available data filesystems were also mounted"
+    else
+      log "Audio CD detected in $device; it has no filesystem to mount"
+      rmdir "$mount_dir" 2>/dev/null || :
+    fi
+  elif [ "$mounted" -eq 0 ]; then
+    log "No mountable ISO 9660 or UDF filesystem detected on $device"
+    rmdir "$mount_dir" 2>/dev/null || :
+  fi
+}
+
+if [ "$action" = remove ]; then
+  remove_mounts
+  exit $?
+fi
+
+[ -b "$device" ] || exit 0
+is_usb_device || exit 0
+if is_md_member; then
+  log "Skipping md RAID member device $device"
+  exit 0
+fi
+
+case "$name" in
+  sr[0-9]*)
+    mount_optical_media
+    exit $?
+    ;;
+esac
+
+[ -e "/sys/class/block/$name/partition" ] || exit 0
+device_real=$(readlink -f "$device") || exit 1
+uuid=$(blkid -s UUID -o value "$device" 2>/dev/null || :)
+label=$(blkid -s LABEL -o value "$device" 2>/dev/null || :)
+while read -r source target fstype options dump pass remainder; do
+  case "$source" in ''|\#*) continue ;; esac
+  case "$source" in
+    /dev/*)
+      source_real=$(readlink -f "$source" 2>/dev/null || :)
+      [ "$source_real" = "$device_real" ] && exit 0
+      ;;
+    UUID=*)
+      [ -n "$uuid" ] && [ "${source#UUID=}" = "$uuid" ] && exit 0
+      ;;
+    LABEL=*)
+      [ -n "$label" ] && [ "${source#LABEL=}" = "$label" ] && exit 0
+      ;;
+    PARTUUID=*)
+      partuuid=$(blkid -s PARTUUID -o value "$device" 2>/dev/null || :)
+      [ -n "$partuuid" ] && [ "${source#PARTUUID=}" = "$partuuid" ] && exit 0
+      ;;
+  esac
+done < /etc/fstab
+
+[ ! -L /media/usb ] || {
+  log "Refusing symlinked mount root /media/usb"
+  exit 1
+}
+mkdir -p /media/usb
+[ ! -L "$mount_dir" ] || {
+  log "Refusing symlinked mountpoint $mount_dir"
+  exit 1
+}
+mkdir -p "$mount_dir"
+mountpoint -q "$mount_dir" && exit 0
+if find "$mount_dir" -mindepth 1 -print -quit | grep -q .; then
+  log "Refusing to mount over non-empty directory $mount_dir"
+  exit 1
+fi
+fstype=$(blkid -s TYPE -o value "$device" 2>/dev/null || :)
+case "$fstype" in
+  ext2|ext3|ext4|vfat|exfat|ntfs) ;;
+  *) rmdir "$mount_dir" 2>/dev/null || :; exit 0 ;;
+esac
+mount -t "$fstype" -o rw,nosuid,nodev,noexec "$device" "$mount_dir" || {
+  rmdir "$mount_dir" 2>/dev/null || :
+  log "Could not mount $device"
+  exit 1
+}
+log "Mounted $device at $mount_dir"

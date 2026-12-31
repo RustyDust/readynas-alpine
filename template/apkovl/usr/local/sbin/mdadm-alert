@@ -1,0 +1,143 @@
+#!/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+set -eu
+
+recovery_reference() {
+  printf '%s\n' "Offline replacement reference (verify every device by serial before use):"
+  printf '%s\n' "Partition dumps use sector units and are references, not commands to replay unchanged."
+  printf '%s\n' "Do not copy the failed disk's GPT GUIDs; a fresh table must have unique GUIDs."
+
+  if array_scan=$(/sbin/mdadm --detail --scan 2>&1); then
+    arrays=$(printf '%s\n' "$array_scan" | awk '$1 == "ARRAY" {print $2}')
+  else
+    arrays=
+    printf '\nCould not scan active arrays:\n%s\n' "$array_scan"
+  fi
+  case "$array" in
+    ''|unknown) ;;
+    *)
+      case " $arrays " in
+        *" $array "*) ;;
+        *) arrays="${arrays}${arrays:+ }$array" ;;
+      esac
+      ;;
+  esac
+
+  printf '\n%s\n' "Array details and safe add-command examples:"
+  printf '%s\n' "Only use an add command for an array whose failed member is being replaced."
+  if [ -z "$arrays" ]; then
+    printf '%s\n' "No active array paths could be collected."
+  fi
+  for candidate in $arrays; do
+    printf '\nArray: %s\n' "$candidate"
+    if details=$(/sbin/mdadm --detail "$candidate" 2>&1); then
+      printf '%s\n' "$details"
+    else
+      printf 'Could not read array details:\n%s\n' "$details"
+    fi
+    printf 'Example only: mdadm %s --add /dev/null/REPLACE_WITH_MEMBER_PARTITION\n' \
+      "$candidate"
+  done
+
+  printf '\n%s\n' "Partition tables from disks backing the reported arrays:"
+  seen_disks=' '
+  for input in $component $arrays; do
+    case "$input" in /dev/*) ;; *) continue ;; esac
+    if disk_rows=$(lsblk -s -n -r -o NAME,TYPE "$input" 2>/dev/null); then
+      disk_names=$(printf '%s\n' "$disk_rows" | awk '$2 == "disk" {print $1}')
+    else
+      printf '\nCould not resolve physical disks for %s.\n' "$input"
+      continue
+    fi
+    for disk_name in $disk_names; do
+      disk="/dev/$disk_name"
+      case "$seen_disks" in *" $disk "*) continue ;; esac
+      seen_disks="$seen_disks$disk "
+      printf '\nDisk reference: %s\n' "$disk"
+      if identity=$(/usr/local/sbin/nas-disk-identities "$disk" 2>&1); then
+        printf '%s\n' "$identity"
+      else
+        printf 'Serial identity unavailable for %s.\n' "$disk"
+      fi
+      if partition_table=$(/sbin/sfdisk --dump "$disk" 2>&1); then
+        printf '%s\n' "$partition_table"
+      else
+        printf 'Could not read partition table:\n%s\n' "$partition_table"
+      fi
+      if logical_sector_bytes=$(/sbin/blockdev --getss "$disk" 2>&1); then
+        printf 'Logical sector size: %s bytes\n' "$logical_sector_bytes"
+      else
+        printf 'Could not read logical sector size:\n%s\n' "$logical_sector_bytes"
+      fi
+      if partition_rows=$(lsblk -n -r -o NAME,TYPE "$disk" 2>&1); then
+        while IFS=' ' read -r partition_name partition_type; do
+          [ "$partition_type" = part ] || continue
+          partition="/dev/$partition_name"
+          if partition_bytes=$(/sbin/blockdev --getsize64 "$partition" 2>&1); then
+            printf 'Partition size: %s %s bytes\n' "$partition" "$partition_bytes"
+          else
+            printf 'Could not read byte size for %s:\n%s\n' \
+              "$partition" "$partition_bytes"
+          fi
+        done <<PARTITIONS
+$partition_rows
+PARTITIONS
+      else
+        printf 'Could not list partitions for %s:\n%s\n' "$disk" "$partition_rows"
+      fi
+    done
+  done
+
+  printf '\n%s\n' "Intentionally non-runnable sgdisk examples; /dev/null is not a directory:"
+  printf '%s\n' "sgdisk -R /dev/null/REPLACE_WITH_NEW_DISK /dev/REPLACE_WITH_HEALTHY_SOURCE_DISK"
+  printf '%s\n' "sgdisk -G /dev/null/REPLACE_WITH_NEW_DISK"
+  printf '%s\n' "Replace placeholders only after verifying the source, target, serials, and partition-to-array mapping."
+  printf '%s\n' "The /dev/null/REPLACE_WITH_MEMBER_PARTITION paths above are also intentionally invalid."
+  return 0
+}
+
+event=${1:-unknown}
+array=${2:-unknown}
+component=${3:-}
+case "$event" in
+  Fail|FailSpare|DegradedArray|DeviceDisappeared)
+    if [ -n "$component" ]; then
+      disk_identities=$(/usr/local/sbin/nas-disk-identities "$component" 2>/dev/null) ||
+        disk_identities=
+    else
+      disk_identities=
+    fi
+    if [ -z "$disk_identities" ]; then
+      disk_identities=$(/usr/local/sbin/nas-disk-identities "$array" 2>/dev/null) ||
+        disk_identities="  Disk serials unavailable"
+    fi
+	array_detail=$(/sbin/mdadm --detail "$array" 2>&1) ||
+	  array_detail="Could not read details for $array"
+	mdstat=$(cat /proc/mdstat 2>&1) || mdstat="Could not read /proc/mdstat"
+	assemble_log=$(cat /var/log/mdadm-assemble.log 2>&1) ||
+	  assemble_log="Assembly log unavailable"
+	recovery_info=$(recovery_reference)
+
+    message="mdadm event: $event
+Array: $array
+Component: ${component:-n/a}
+
+Disk identity:
+${disk_identities:-n/a}
+
+Array detail:
+${array_detail:-n/a}
+
+Current /proc/mdstat:
+${mdstat:-n/a}
+
+Recent mdadm assembly log:
+${assemble_log:-n/a}
+
+$recovery_info"
+
+    /usr/local/sbin/nas-alert-shutdown \
+      mdadm-alert "ReadyNAS RAID failure" recovery-grace "$message" "$array"
+    ;;
+esac

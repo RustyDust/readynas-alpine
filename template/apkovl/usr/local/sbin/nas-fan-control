@@ -1,0 +1,258 @@
+#!/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+set -eu
+
+CONFIG=/etc/conf.d/nas-fan-control
+if [ ! -r "$CONFIG" ]; then
+  echo "Missing fan-control config: $CONFIG" >&2
+  exit 1
+fi
+. "$CONFIG"
+
+fail() {
+  echo "nas-fan-control: $*" >&2
+  logger -t nas-fan-control "$*"
+  exit 1
+}
+
+is_uint() {
+  case "$1" in ''|*[!0-9]*) return 1 ;; esac
+  return 0
+}
+
+for value in "$CPU_MIN_TEMP_C" "$CPU_MAX_TEMP_C" "$DISK_MIN_TEMP_C" \
+  "$DISK_MAX_TEMP_C" "$SENSOR_MAX_TEMP_C" "$PWM_MIN" "$PWM_MAX" \
+  "$FAN_INTERVAL_SECONDS"; do
+  is_uint "$value" || fail "Invalid numeric fan-control setting: $value"
+done
+[ "$CPU_MAX_TEMP_C" -gt "$CPU_MIN_TEMP_C" ] ||
+  fail "CPU_MAX_TEMP_C must exceed CPU_MIN_TEMP_C"
+[ "$DISK_MAX_TEMP_C" -gt "$DISK_MIN_TEMP_C" ] ||
+  fail "DISK_MAX_TEMP_C must exceed DISK_MIN_TEMP_C"
+[ "$PWM_MAX" -le 255 ] && [ "$PWM_MIN" -lt "$PWM_MAX" ] ||
+  fail "PWM settings must satisfy 0 <= PWM_MIN < PWM_MAX <= 255"
+[ "$FAN_INTERVAL_SECONDS" -gt 0 ] ||
+  fail "FAN_INTERVAL_SECONDS must be greater than zero"
+
+case "$SENSOR_DRIVER" in
+  auto|nct6775|it87) ;;
+  *) fail "SENSOR_DRIVER must be auto, nct6775, or it87" ;;
+esac
+case "$FAN_PWM" in pwm[0-9]*) ;; *) fail "Invalid FAN_PWM name" ;; esac
+case "$FAN_RPM_INPUT" in fan[0-9]*_input) ;; *) fail "Invalid FAN_RPM_INPUT name" ;; esac
+case "$CPU_TEMP_INPUT" in ''|temp[0-9]*_input) ;; *) fail "Invalid CPU_TEMP_INPUT name" ;; esac
+
+AUTO_DRIVER=$SENSOR_DRIVER
+if [ "$SENSOR_DRIVER" = nct6775 ]; then
+  modprobe nct6775 || fail "Could not load the nct6775 driver"
+elif [ "$SENSOR_DRIVER" = it87 ]; then
+  modprobe it87 || fail "Could not load the it87 driver"
+else
+  modprobe nct6775 2>/dev/null || :
+  for candidate in /sys/class/hwmon/hwmon*; do
+    [ -r "$candidate/name" ] || continue
+    chip_name=$(cat "$candidate/name") || continue
+    case "$chip_name" in
+      nct6106|nct6116|nct67[0-9]*)
+        if [ -r "$candidate/$FAN_PWM" ] &&
+           [ -r "$candidate/${FAN_PWM}_enable" ] &&
+           [ -r "$candidate/$FAN_RPM_INPUT" ]; then
+          AUTO_DRIVER=nct6775
+          break
+        fi
+        ;;
+    esac
+  done
+  if [ "$AUTO_DRIVER" = auto ]; then
+    modprobe it87 2>/dev/null || :
+    AUTO_DRIVER=it87
+  fi
+fi
+
+HWMON=
+if [ -n "$HWMON_DEVICE" ]; then
+  case "$HWMON_DEVICE" in /sys/class/hwmon/hwmon[0-9]*) ;; *)
+    fail "HWMON_DEVICE must be a /sys/class/hwmon/hwmonN path" ;;
+  esac
+  [ -d "$HWMON_DEVICE" ] || fail "Configured HWMON_DEVICE is unavailable"
+  HWMON=$HWMON_DEVICE
+else
+  for candidate in /sys/class/hwmon/hwmon*; do
+    [ -r "$candidate/name" ] || continue
+    chip_name=$(cat "$candidate/name") || fail "Could not read hwmon chip name"
+    case "$chip_name" in nct6106|nct6116|nct67[0-9]*|it87*) ;; *) continue ;; esac
+    case "$AUTO_DRIVER:$chip_name" in
+      nct6775:nct6106|nct6775:nct6116|nct6775:nct67[0-9]*|it87:it87*) ;;
+      *) continue ;;
+    esac
+    [ -r "$candidate/$FAN_PWM" ] && [ -r "$candidate/${FAN_PWM}_enable" ] &&
+      [ -r "$candidate/$FAN_RPM_INPUT" ] || continue
+    [ -z "$HWMON" ] || fail "More than one matching PWM sensor device found; set HWMON_DEVICE"
+    HWMON=$candidate
+  done
+fi
+[ -n "$HWMON" ] || fail "No supported nct6775/it87 PWM sensor device was found"
+[ -r "$HWMON/name" ] || fail "Could not read the selected hwmon chip name"
+CHIP_NAME=$(cat "$HWMON/name") || fail "Could not read the selected hwmon chip name"
+if [ "$SENSOR_DRIVER" = auto ] && [ -n "$HWMON_DEVICE" ]; then
+  case "$CHIP_NAME" in
+    nct6106|nct6116|nct67[0-9]*) AUTO_DRIVER=nct6775 ;;
+    it87*) AUTO_DRIVER=it87 ;;
+    *) fail "HWMON_DEVICE is not an nct6775 or it87 sensor" ;;
+  esac
+fi
+case "$AUTO_DRIVER:$CHIP_NAME" in
+  nct6775:nct6106|nct6775:nct6116|nct6775:nct67[0-9]*|it87:it87*) ;;
+  *) fail "Selected hwmon device does not match SENSOR_DRIVER" ;;
+esac
+[ -r "$HWMON/$FAN_PWM" ] && [ -r "$HWMON/${FAN_PWM}_enable" ] &&
+  [ -r "$HWMON/$FAN_RPM_INPUT" ] ||
+  fail "Configured PWM or fan-speed sensor is unavailable"
+[ -w "$HWMON/$FAN_PWM" ] && [ -w "$HWMON/${FAN_PWM}_enable" ] ||
+  fail "Configured PWM controls are not writable"
+printf '1\n' > "$HWMON/${FAN_PWM}_enable" ||
+  fail "Could not enable manual PWM control"
+printf '%s\n' "$PWM_MAX" > "$HWMON/$FAN_PWM" ||
+  fail "Could not set the initial full-fan failsafe"
+
+if [ -n "$CPU_TEMP_INPUT" ]; then
+  [ -r "$HWMON/$CPU_TEMP_INPUT" ] ||
+    fail "Configured CPU_TEMP_INPUT is unavailable"
+  CPU_TEMP_PATH=$HWMON/$CPU_TEMP_INPUT
+elif [ "$AUTO_DRIVER" = nct6775 ] && [ -r "$HWMON/temp7_input" ]; then
+  CPU_TEMP_PATH=$HWMON/temp7_input
+else
+  CPU_TEMP_PATH=
+  for input in "$HWMON"/temp*_input; do
+    [ -r "$input" ] || continue
+    label_file=${input%_input}_label
+    [ -r "$label_file" ] || continue
+    label=$(cat "$label_file" | tr '[:upper:]' '[:lower:]')
+    case "$label" in *cpu*|*core*|*package*)
+      [ -z "$CPU_TEMP_PATH" ] || fail "Multiple CPU temperature sensors found; set CPU_TEMP_INPUT"
+      CPU_TEMP_PATH=$input
+      ;;
+    esac
+  done
+fi
+[ -n "$CPU_TEMP_PATH" ] ||
+  fail "No unambiguous CPU temperature sensor found; set CPU_TEMP_INPUT"
+
+PWM_PATH=$HWMON/$FAN_PWM
+PWM_ENABLE_PATH=$HWMON/${FAN_PWM}_enable
+FAN_RPM_PATH=$HWMON/$FAN_RPM_INPUT
+
+read_temperatures() {
+  raw_cpu=$(cat "$CPU_TEMP_PATH") || return 1
+  is_uint "$raw_cpu" || return 1
+  CPU_TEMP_C=$raw_cpu
+  if [ "$CPU_TEMP_C" -gt 1000 ]; then
+    CPU_TEMP_C=$((CPU_TEMP_C / 1000))
+  fi
+
+  DISK_TEMP_C=
+  DISK_TEMP_SOURCE=
+  disk_rows=$(/usr/local/sbin/nas-disk-status) || return 1
+  found_disk=0
+  while IFS=' ' read -r state disk disk_temp; do
+    found_disk=1
+    [ "$state" = awake ] || continue
+    is_uint "$disk_temp" || continue
+    if [ -z "$DISK_TEMP_C" ] || [ "$disk_temp" -gt "$DISK_TEMP_C" ]; then
+      DISK_TEMP_C=$disk_temp
+      DISK_TEMP_SOURCE=$disk
+    fi
+  done <<DISK_ROWS
+$disk_rows
+DISK_ROWS
+  [ "$found_disk" -eq 1 ] || return 1
+  [ -n "$DISK_TEMP_C" ] || DISK_TEMP_SOURCE=CPU-only
+  FAN_RPM=$(cat "$FAN_RPM_PATH") || return 1
+  is_uint "$FAN_RPM" || return 1
+}
+
+thermal_shutdown() {
+  reason=$1
+  thermal_disk=${2:-}
+  printf '%s\n' "$PWM_MAX" > "$PWM_PATH" ||
+    fail "Could not set full fan speed before thermal shutdown"
+
+  if [ -n "$thermal_disk" ]; then
+    disk_identity=$(/usr/local/sbin/nas-disk-identities "$thermal_disk" 2>/dev/null) ||
+      disk_identity="  $thermal_disk (serial unavailable)"
+  else
+    disk_identity="  No specific disk; temperature source is CPU/hwmon"
+  fi
+  message="Over-temperature detected: $reason
+Disk identity:
+$disk_identity
+Shutting down immediately to cool."
+  /usr/local/sbin/nas-alert-shutdown \
+    nas-fan-control "ReadyNAS thermal shutdown" immediate "$message"
+}
+
+if [ "${1:-}" = --check ]; then
+  echo "$CHIP_NAME PWM controls are ready"
+  exit 0
+fi
+
+failsafe_full_speed() {
+  set +e
+  printf '1\n' > "$PWM_ENABLE_PATH" 2>/dev/null
+  printf '%s\n' "$PWM_MAX" > "$PWM_PATH" 2>/dev/null
+}
+trap failsafe_full_speed EXIT
+trap 'exit 0' HUP INT TERM
+
+printf '1\n' > "$PWM_ENABLE_PATH" ||
+  fail "Could not enable manual PWM control"
+printf '%s\n' "$PWM_MAX" > "$PWM_PATH" ||
+  fail "Could not set the initial full-fan failsafe"
+
+LAST_LOGGED_PWM=
+while :; do
+  read_temperatures ||
+    fail "Sensor read failed; leaving fan at maximum PWM"
+
+  if [ -n "$DISK_TEMP_C" ] && [ "$DISK_TEMP_C" -ge "$DISK_MAX_TEMP_C" ]; then
+    thermal_shutdown \
+      "$DISK_TEMP_SOURCE temperature is ${DISK_TEMP_C}C (limit ${DISK_MAX_TEMP_C}C)" \
+      "$DISK_TEMP_SOURCE"
+  fi
+  for input in /sys/class/hwmon/hwmon*/temp*_input; do
+    [ -r "$input" ] || continue
+    raw=$(cat "$input") || continue
+    case "$raw" in ''|*[!0-9]*) continue ;; esac
+    temperature=$((raw / 1000))
+    if [ "$temperature" -ge "$SENSOR_MAX_TEMP_C" ] &&
+       [ "$temperature" -ne 127 ]; then
+      thermal_shutdown \
+        "$input reports ${temperature}C (limit ${SENSOR_MAX_TEMP_C}C)"
+    fi
+  done
+
+  cpu_percent=$(((CPU_TEMP_C - CPU_MIN_TEMP_C) * 100 /
+    (CPU_MAX_TEMP_C - CPU_MIN_TEMP_C)))
+  speed_percent=$cpu_percent
+  if [ -n "$DISK_TEMP_C" ]; then
+    disk_percent=$(((DISK_TEMP_C - DISK_MIN_TEMP_C) * 100 /
+      (DISK_MAX_TEMP_C - DISK_MIN_TEMP_C)))
+    [ "$disk_percent" -ge "$speed_percent" ] || speed_percent=$disk_percent
+  fi
+  [ "$speed_percent" -ge 0 ] || speed_percent=0
+  [ "$speed_percent" -le 100 ] || speed_percent=100
+  pwm=$((PWM_MIN + (PWM_MAX - PWM_MIN) * speed_percent / 100))
+  printf '%s\n' "$pwm" > "$PWM_PATH" ||
+    fail "Could not set PWM; leaving fan at maximum"
+  disk_temp_log=unavailable
+  if [ -n "$DISK_TEMP_C" ]; then
+    disk_temp_log="${DISK_TEMP_C}C"
+  fi
+  if [ "$pwm" != "$LAST_LOGGED_PWM" ]; then
+    logger -t nas-fan-control \
+      "chip=$CHIP_NAME cpu=${CPU_TEMP_C}C disk=$disk_temp_log drive=$DISK_TEMP_SOURCE rpm=$FAN_RPM pwm=$pwm"
+    LAST_LOGGED_PWM=$pwm
+  fi
+  sleep "$FAN_INTERVAL_SECONDS"
+done

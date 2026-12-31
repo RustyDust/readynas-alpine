@@ -1,0 +1,73 @@
+#!/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+set -eu
+
+fail() {
+  echo "btrfs-snapshot: $*" >&2
+  exit 1
+}
+
+[ "$(id -u)" -eq 0 ] || fail "run as root"
+[ "$#" -eq 1 ] || fail "usage: btrfs-snapshot /data/<subvolume>"
+
+mountpoint -q /data || fail "/data is not mounted"
+
+source=$(realpath -e "$1") || fail "source path does not exist: $1"
+
+case "$source" in
+  /data|/data/*) ;;
+  *) fail "source must be /data or inside /data" ;;
+esac
+
+case "$source" in
+  /data/.rnx-snapshots|/data/.rnx-snapshots/*)
+    fail "refusing to snapshot the fallback snapshot directory"
+    ;;
+esac
+
+[ -d "$source" ] || fail "source is not a directory: $source"
+
+btrfs subvolume show "$source" >/dev/null 2>&1 ||
+  fail "source is not a Btrfs subvolume root: $source"
+
+# Prefer a Snapper-style .snapshots directory only if it is a subvolume.
+SNAPSHOTS="$source/.snapshots"
+
+if [ -L "$SNAPSHOTS" ]; then
+  fail "refusing symlinked snapshot directory: $SNAPSHOTS"
+fi
+
+if [ ! -d "$SNAPSHOTS" ] ||
+   ! btrfs subvolume show "$SNAPSHOTS" >/dev/null 2>&1; then
+  SNAPSHOTS=/data/.rnx-snapshots
+fi
+
+[ ! -L "$SNAPSHOTS" ] ||
+  fail "refusing symlinked snapshot directory: $SNAPSHOTS"
+
+if [ -e "$SNAPSHOTS" ] && [ ! -d "$SNAPSHOTS" ]; then
+  fail "snapshot path exists and is not a directory: $SNAPSHOTS"
+fi
+
+if [ "$SNAPSHOTS" = /data/.rnx-snapshots ]; then
+  if [ "$source" = /data ]; then
+    # The destination must be a separate subvolume, not an ordinary
+    # directory inside the source subvolume.
+    btrfs subvolume show "$SNAPSHOTS" >/dev/null 2>&1 ||
+      fail "$SNAPSHOTS must already exist as a separate Btrfs subvolume when source is /data"
+  else
+    # For a child source subvolume, this fallback is outside the source.
+    [ -d "$SNAPSHOTS" ] || mkdir "$SNAPSHOTS" ||
+      fail "could not create snapshot directory: $SNAPSHOTS"
+  fi
+fi
+
+STAMP=$(date +%Y%m%d-%H%M%S)-$$
+DEST="$SNAPSHOTS/$STAMP-${source##*/}"
+
+if ! btrfs subvolume snapshot -r "$source" "$DEST"; then
+  fail "snapshot failed for $source"
+fi
+
+printf 'Created read-only snapshot: %s\n' "$DEST"
