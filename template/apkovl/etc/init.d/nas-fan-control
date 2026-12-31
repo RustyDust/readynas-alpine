@@ -1,0 +1,14 @@
+#!/sbin/openrc-run
+
+description="NAS hwmon fan control"
+command="/usr/local/sbin/nas-fan-control"
+command_background="yes"
+pidfile="/run/${RC_SVCNAME}.pid"
+
+depend() {
+  need modules localmount
+}
+
+start_pre() {
+  "$command" --check
+}

@@ -1,0 +1,16 @@
+#!/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+set -eu
+
+device=${SMARTD_DEVICE:-${SMARTD_DEVICESTRING:-unknown}}
+message=${SMARTD_MESSAGE:-SMART health check reported a problem}
+disk_identity=$(/usr/local/sbin/nas-disk-identities "$device" 2>/dev/null) ||
+  disk_identity="  $device (serial unavailable)"
+
+/usr/local/sbin/nas-alert-shutdown \
+  smartd-alert "ReadyNAS SMART health failure" recovery-grace \
+  "$message
+Device: $device
+Disk identity:
+$disk_identity"

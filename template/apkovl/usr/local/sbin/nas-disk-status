@@ -1,0 +1,56 @@
+#!/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+set -eu
+
+is_uint() {
+  case "$1" in ''|*[!0-9]*) return 1 ;; esac
+  return 0
+}
+
+found_disk=0
+seen_disks=' '
+for member in /sys/block/md*/slaves/*; do
+  [ -e "$member" ] || continue
+  member_name=${member##*/}
+  disk_names=$(lsblk -s -n -r -o NAME,TYPE "/dev/$member_name") ||
+    exit 1
+  disk_names=$(printf '%s\n' "$disk_names" |
+    awk '$2 == "disk" {print $1}')
+  [ -n "$disk_names" ] || exit 1
+  for disk_name in $disk_names; do
+    disk="/dev/$disk_name"
+    [ -b "$disk" ] || exit 1
+    case "$seen_disks" in *" $disk "*) continue ;; esac
+    seen_disks="$seen_disks$disk "
+    found_disk=1
+
+    report=
+    if report=$(smartctl -n standby -j -A "$disk" 2>/dev/null); then
+      :
+    fi
+    if printf '%s\n' "$report" | grep -qi 'STANDBY mode'; then
+      printf 'asleep %s -\n' "$disk"
+      continue
+    fi
+    if [ -z "$report" ]; then
+      printf 'unknown %s -\n' "$disk"
+      continue
+    fi
+    temperature=$(printf '%s\n' "$report" |
+      jq -r '.temperature.current // .nvme_smart_health_information_log.temperature // empty' \
+        2>/dev/null) || temperature=
+    if ! is_uint "$temperature"; then
+      temperature=$(hdparm -H "$disk" 2>/dev/null |
+        sed -nE 's/[^0-9]*([0-9]+).*/\1/p' | sort -nr | head -n 1) ||
+        temperature=
+    fi
+    if is_uint "$temperature"; then
+      printf 'awake %s %s\n' "$disk" "$temperature"
+    else
+      printf 'awake %s -\n' "$disk"
+    fi
+  done
+done
+
+[ "$found_disk" -eq 1 ]

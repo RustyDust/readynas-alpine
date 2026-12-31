@@ -1,0 +1,20 @@
+#!/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+set -eu
+
+device=${1:-}
+case "$device" in
+  /dev/*) ;;
+  *) device="/dev/$device" ;;
+esac
+[ -b "$device" ] || exit 1
+
+rows=$(lsblk -s -n -r -o NAME,TYPE,SERIAL "$device") || exit 1
+printf '%s\n' "$rows" |
+  awk '$2 == "disk" {
+    serial = $3
+    if (serial == "") serial = "unavailable"
+    printf "  /dev/%s (serial %s)\n", $1, serial
+    found = 1
+  } END { if (!found) exit 1 }'

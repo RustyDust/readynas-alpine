@@ -1,0 +1,13 @@
+#!/sbin/openrc-run
+
+description="Set standby timers on ReadyNAS data disks"
+
+depend() {
+  need mdadm-raid localmount
+}
+
+start() {
+  ebegin "Setting standby timers on data disks"
+  /usr/local/sbin/nas-hdd-sleep
+  eend $?
+}

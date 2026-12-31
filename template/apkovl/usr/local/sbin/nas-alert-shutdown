@@ -1,0 +1,107 @@
+#!/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+set -eu
+
+[ "$#" -ge 4 ] && [ "$#" -le 5 ] || {
+  echo "usage: nas-alert-shutdown tag subject immediate|recovery-grace message [array]" >&2
+  exit 2
+}
+
+tag=$1
+subject=$2
+mode=$3
+message=$4
+alert_array=${5:-}
+
+array_is_healthy() {
+  details=$(/sbin/mdadm --detail "$1" 2>/dev/null) || return 1
+  state=$(printf '%s\n' "$details" |
+    awk -F: '/^[[:space:]]*State[[:space:]]*:/ {sub(/^[[:space:]]*/, "", $2); print $2; exit}')
+  raid_devices=$(printf '%s\n' "$details" |
+    awk -F: '/^[[:space:]]*Raid Devices[[:space:]]*:/ {gsub(/[[:space:]]/, "", $2); print $2; exit}')
+  active_devices=$(printf '%s\n' "$details" |
+    awk -F: '/^[[:space:]]*Active Devices[[:space:]]*:/ {gsub(/[[:space:]]/, "", $2); print $2; exit}')
+  failed_devices=$(printf '%s\n' "$details" |
+    awk -F: '/^[[:space:]]*Failed Devices[[:space:]]*:/ {gsub(/[[:space:]]/, "", $2); print $2; exit}')
+
+  case "$state" in
+    ''|*degraded*|*faulty*|*recovering*|*reshape*|*resync*) return 1 ;;
+  esac
+  case "$raid_devices:$active_devices:$failed_devices" in
+    *[!0-9:]*|:*|*::*|*:) return 1 ;;
+  esac
+  [ "$raid_devices" -gt 0 ] &&
+    [ "$active_devices" -eq "$raid_devices" ] &&
+    [ "$failed_devices" -eq 0 ]
+}
+
+all_arrays_healthy() {
+  [ -r /proc/mdstat ] || return 1
+  scan=$(/sbin/mdadm --detail --scan 2>/dev/null) || return 1
+  arrays=$(printf '%s\n' "$scan" | awk '$1 == "ARRAY" {print $2}')
+  [ -n "$arrays" ] || return 1
+
+  for array in $arrays; do
+    array_is_healthy "$array" || return 1
+  done
+
+  case "$alert_array" in
+    ''|unknown) ;;
+    *) array_is_healthy "$alert_array" || return 1 ;;
+  esac
+  return 0
+}
+
+case "$mode" in
+  immediate) delay=0 ;;
+  recovery-grace)
+    uptime_seconds=$(awk 'NR == 1 {print int($1)}' /proc/uptime 2>/dev/null) ||
+      uptime_seconds=
+    case "$uptime_seconds" in
+      ''|*[!0-9]*)
+        logger -t "$tag" "Cannot read uptime; using 300-second shutdown grace"
+        delay=300
+        ;;
+      *)
+        if [ "$uptime_seconds" -lt 300 ]; then
+          logger -t "$tag" "Early-boot failure; applying 300-second shutdown grace"
+          delay=300
+        else
+          delay=5
+        fi
+        ;;
+    esac
+    message="$message (shutdown in ${delay}s)"
+    ;;
+  *)
+    echo "nas-alert-shutdown: invalid delay mode: $mode" >&2
+    exit 2
+    ;;
+esac
+
+logger -t "$tag" "$message"
+if ! printf 'To: root\nSubject: %s\n\n%s\n' "$subject" "$message" |
+    msmtp -t; then
+  logger -t "$tag" "Alert email could not be sent"
+fi
+sync
+[ "$delay" -eq 0 ] || sleep "$delay"
+if [ "$tag" = mdadm-alert ] && grep -Eq 'recovery|resync|reshape' /proc/mdstat; then
+  logger -t "$tag" "RAID recovery is active; skipping scheduled poweroff"
+  exit 0
+fi
+if [ "$tag" = mdadm-alert ]; then
+  if all_arrays_healthy; then
+    logger -t "$tag" "All RAID arrays are healthy; skipping scheduled poweroff"
+    exit 0
+  fi
+  logger -t "$tag" "Could not confirm all RAID arrays are healthy; proceeding with scheduled poweroff"
+fi
+poweroff || {
+  logger -t "$tag" "Could not power off after alert"
+  exit 1
+}
+while :; do
+  sleep 60
+done

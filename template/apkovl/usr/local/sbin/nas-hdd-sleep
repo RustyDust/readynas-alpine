@@ -1,0 +1,43 @@
+#!/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+set -eu
+
+fail() {
+  logger -t nas-hdd-sleep "$*"
+  exit 1
+}
+
+mountpoint -q /data || fail "/data is not mounted"
+data_source=$(findmnt -nro SOURCE --target /data) ||
+  fail "Could not identify the /data block device"
+case "$data_source" in *'['*) data_source=${data_source%%\[*} ;; esac
+case "$data_source" in
+  /dev/*) ;;
+  *) fail "Unexpected /data device source: $data_source" ;;
+esac
+
+disk_rows=$(lsblk -s -n -r -o NAME,TYPE,ROTA,TRAN "$data_source") ||
+  fail "Could not list disks backing $data_source"
+disk_names=$(printf '%s\n' "$disk_rows" |
+  awk '$2 == "disk" && $3 == "1" && $4 != "usb" {print $1}')
+if [ -z "$disk_names" ]; then
+  logger -t nas-hdd-sleep "No rotational non-USB disks found backing /data"
+  exit 0
+fi
+
+failed=0
+for disk_name in $disk_names; do
+  case "$disk_name" in ''|*[!A-Za-z0-9_-]*)
+    logger -t nas-hdd-sleep "Ignoring unexpected block-device name: $disk_name"
+    failed=1
+    continue
+    ;;
+  esac
+  disk="/dev/$disk_name"
+  if ! hdparm -S 60 "$disk"; then
+    logger -t nas-hdd-sleep "Could not set standby timeout on $disk"
+    failed=1
+  fi
+done
+[ "$failed" -eq 0 ] || exit 1

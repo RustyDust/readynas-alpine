@@ -16,7 +16,7 @@ if test -f /boot/.readynas_converted; then
     UID=`echo ${line} | awk -F: '{ print $3 }'`
     UGID=`echo ${line} | awk -F: '{ print $4 }'`
     UHOME=`echo ${line} | awk -F: '{ print $6 }'`
-    if test ${UID} -ge 98; then
+    if test ${UID} -gt 98; then
       # found someone we're interested in
       echo "Checking user $UNAME"
       AUSER=$(grep "^${UNAME}:" /etc/passwd || true)
@@ -614,8 +614,7 @@ CUPSALLOW=
 ETHS=$(ifconfig | awk '/Ethernet/ { print $1 }' || true)
 ETHS=$(printf '%s\n' "$ETHS" | tr -d ':')
 for ETH in $ETHS; do
-  CUPSALLOW="${CUPSALLOW}
-  Allow @IF(${ETH})"
+  CUPSALLOW="${CUPSALLOW}\n  Allow @IF(${ETH})"
   # IPADDRS="`ip a s $ETH | grep inet | grep -v 'scope link' | awk '{ print $2 }'`"
   # for IPAD in ${IPADDRS}; do
   #   CUPSALLOW="${CUPSALLOW}\n  Allow ${IPAD}"
@@ -623,7 +622,8 @@ for ETH in $ETHS; do
 done
 
 # Note: use '#' as separator since CUPSALLOW contains '/'
-sed -e "s#%CUPSALLOW%#${CUPSALLOW}#g" /etc/readynas/cups/cupsd.conf.template > /etc/cups/cupsd.conf || true
+sed -i -e "s#%CUPSALLOW%#${CUPSALLOW}#g" /etc/cups/cupsd.conf ||
+  fail "Unable to update CUPS configuration"
 adduser root lpadmin || true
 
 # force ssh running
@@ -739,7 +739,6 @@ while IFS= read -r line || [ -n "$line" ]; do
             esac
             ;;
     esac
-
     case "$src" in
         /dev/md*)
             uuid=$(blkid -s UUID -o value "$src" 2>/dev/null) || uuid=
@@ -763,10 +762,10 @@ rm -f "$tmp"
 
 # Keep temporary files and volatile logs in memory without duplicating fstab entries.
 if ! awk '$1 !~ /^#/ && $2 == "/tmp" { found = 1 } END { exit !found }' /mnt/etc/fstab; then
-  echo "tmpfs         /tmp            tmpfs   nosuid,nodev  0   0" >> /mnt/etc/fstab
+  echo "tmpfs         /tmp            tmpfs   nosuid,nodev,noexec,size=1g  0   0" >> /mnt/etc/fstab
 fi
 if ! awk '$1 !~ /^#/ && $2 == "/var/log" { found = 1 } END { exit !found }' /mnt/etc/fstab; then
-  echo "tmpfs         /var/log        tmpfs   nosuid,nodev,noexec,mode=0755,size=32m  0   0" \
+  echo "tmpfs         /var/log        tmpfs   nosuid,nodev,noexec,mode=0755,size=1g  0   0" \
     >> /mnt/etc/fstab
 fi
 
@@ -788,16 +787,71 @@ fi
 # apks to bake into the ISO
 APKS="avahi btrfs-progs ca-certificates coreutils cups cups-filters curl"
 APKS="${APKS} dhcpcd docker docker-openrc dosfstools e2fsprogs epson-inkjet-printer-escpr exfatprogs gawk hdparm iptables iptables-openrc jq"
-APKS="${APKS} lm-sensors lvm2"
+APKS="${APKS} libcdio-tools lm-sensors lvm2"
 APKS="${APKS} lm-sensors-fancontrol mc mdadm mdadm-openrc msmtp nano net-snmp nfs-utils ntfs-3g"
 APKS="${APKS} nvme-cli openssh parted proftpd quota-tools rsync samba sane sane-backends shadow"
 APKS="${APKS} smartmontools smartmontools-openrc util-linux vim"
-APKS="${APKS} eudev eudev-openrc mdadm-udev udev-init-scripts udev-init-scripts-openrc"
 
 # specific to booted os
 sed -i 's|^#http://cdn.alpinelinux.org/v3.25/community|http://cdn.alpinelinux.org/v3.25/community|' /mnt/etc/apk/repositories
 apk --root /mnt update
 apk --root /mnt add ${APKS}
+
+mdev_config=/mnt/etc/mdev.conf
+if [ ! -f "$mdev_config" ]; then
+  : > "$mdev_config" || fail "Could not create installed-system mdev config"
+fi
+mdev_config_tmp=$(mktemp) ||
+  fail "Could not create temporary mdev config"
+if ! awk '
+  function first_field(line, fields, count) {
+    sub(/^[ \t]*/, "", line)
+    if (line == "" || line ~ /^#/) return ""
+    count = split(line, fields, /[ \t]+/)
+    return fields[1]
+  }
+  {
+    lines[NR] = $0
+    field = first_field($0)
+    if (field == "sd[a-z].*" && !sd_line) sd_line = NR
+    if (field == "sr[0-9]+" && !sr_line) sr_line = NR
+    if (field == "(.*)!(.*)") fallback_line = NR
+  }
+  END {
+    if (fallback_line && sd_line > fallback_line) sd_line = 0
+    if (fallback_line && sr_line > fallback_line) sr_line = 0
+    sd_rule = "sd[a-z].*       root:disk 0660 */usr/local/sbin/nas-usb-storage"
+    sr_rule = "sr[0-9]+        root:cdrom 0660 */usr/local/sbin/nas-usb-storage"
+    for (i = 1; i <= NR; i++) {
+      field = first_field(lines[i])
+      if (field == "sd[a-z].*") {
+        if (i == sd_line) print sd_rule
+        continue
+      }
+      if (field == "sr[0-9]+") {
+        if (i == sr_line) print sr_rule
+        continue
+      }
+      if (i == fallback_line) {
+        if (!sd_line) print sd_rule
+        if (!sr_line) print sr_rule
+      }
+      print lines[i]
+    }
+    if (!fallback_line) {
+      if (!sd_line) print sd_rule
+      if (!sr_line) print sr_rule
+    }
+  }
+' "$mdev_config" > "$mdev_config_tmp"; then
+  rm -f "$mdev_config_tmp"
+  fail "Unable to generate installed-system mdev rules"
+fi
+if ! cat "$mdev_config_tmp" > "$mdev_config"; then
+  rm -f "$mdev_config_tmp"
+  fail "Unable to install installed-system mdev rules"
+fi
+rm -f "$mdev_config_tmp"
 
 # =========================================================
 # 
